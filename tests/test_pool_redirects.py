@@ -30,7 +30,7 @@ def hello(peer):
     return request
 
 
-def redirect_message(request, owner_port, router_port, **changes):
+def redirect_message(request, owner_port, router_tcp_port, **changes):
     payload = {
         "protocol": "pool_redirect_v1",
         "host": "127.0.0.1",
@@ -40,7 +40,7 @@ def redirect_message(request, owner_port, router_port, **changes):
         "pod_index": 1,
         "pod_count": 2,
         "router_host": "127.0.0.1",
-        "router_port": router_port,
+        "router_port": router_tcp_port,
         "router_ws_port": None,
         "cluster_id": "isolated-test-cluster",
     }
@@ -49,8 +49,8 @@ def redirect_message(request, owner_port, router_port, **changes):
                 client_id=request["client_id"], pool=request["pool"], payload=payload)
 
 
-def send_redirect(peer, request, owner_port, router_port, **changes):
-    message = redirect_message(request, owner_port, router_port, **changes)
+def send_redirect(peer, request, owner_port, router_tcp_port, **changes):
+    message = redirect_message(request, owner_port, router_tcp_port, **changes)
     peer.send(message.pop("type"), **message)
 
 
@@ -85,10 +85,17 @@ def assert_closed(client):
 
 
 @pytest.mark.parametrize("entry_host", ["127.0.0.1", "localhost"])
-def test_router_join_changes_only_transport_and_preserves_client_auth(entry_host):
+def test_router_join_changes_only_transport_and_preserves_client_auth(entry_host, monkeypatch):
     ports = {}
     joined = []
     router_closed = threading.Event()
+    if entry_host == "localhost":
+        getaddrinfo = socket.getaddrinfo
+
+        def resolve(host, *args, **kwargs):
+            return getaddrinfo("127.0.0.1" if host == "localhost" else host, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "getaddrinfo", resolve)
 
     def router(peer):
         hello(peer)
@@ -566,7 +573,7 @@ def test_redirect_switch_fails_old_pending_and_fences_blocked_callback_result(mo
     def old_owner(peer):
         peer.handshake()
         assert dispatch.wait(1)
-        peer.send("call_app", "old-hop", {"event": "job", "data": {}}, client_id="caller")
+        peer.send("call_app", "old-hop", {"event": "job", "data": {}}, pool="old", client_id="caller")
         assert waiting.wait(1)
         request = peer.receive()
         assert request["type"] == "call_process"
@@ -631,7 +638,8 @@ def test_redirect_switch_fails_old_pending_and_fences_blocked_callback_result(mo
             assert len(received) == 1
         finally:
             release.set()
-            thread.join(timeout=1)
+            if thread.ident is not None:
+                thread.join(timeout=1)
             client.disconnect()
 
 
