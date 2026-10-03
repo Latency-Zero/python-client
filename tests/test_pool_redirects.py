@@ -926,3 +926,106 @@ async def test_async_facade_follows_join_and_switch_redirects():
             assert client._client._port == ports["router"]
         finally:
             await client.disconnect()
+
+
+@pytest.mark.parametrize("field,value", [("cluster_id", "different-cluster"), ("pod_count", 3),
+                                         ("router_port", 65000), ("router_ws_port", 65000)])
+def test_routing_metadata_cannot_change_mid_chain(monkeypatch, field, value):
+    clients = capture_client(monkeypatch)
+    ports = {}
+    connections = []
+    original = socket.create_connection
+
+    def connect(address, *args, **kwargs):
+        connections.append(address)
+        return original(address, *args, **kwargs)
+
+    monkeypatch.setattr(server_client.socket, "create_connection", connect)
+
+    def router(peer):
+        hello(peer)
+        request = peer.receive()
+        send_redirect(peer, request, ports["owner"], ports["router"])
+
+    def owner(peer):
+        hello(peer)
+        request = peer.receive()
+        send_redirect(peer, request, 65001, ports["router"], **{field: value})
+
+    with raw_server(owner) as ports["owner"], raw_server(router) as ports["router"]:
+        with pytest.raises(ServerProtocolError, match="metadata changed"):
+            LatZero("latzero://metadata", "pool", port=ports["router"])
+        assert connections == [("127.0.0.1", ports["router"]), ("127.0.0.1", ports["owner"])]
+        assert_closed(clients[0])
+
+
+def test_redirect_receive_path_does_not_destroy_workers_or_run_user_callbacks(monkeypatch):
+    ports = {}
+    stopped = []
+    original = server_client.ReplicaManager.destroy_all
+
+    def destroy(self, timeout=1.0):
+        stopped.append(threading.current_thread().name)
+        return original(self, timeout)
+
+    monkeypatch.setattr(server_client.ReplicaManager, "destroy_all", destroy)
+
+    def old_owner(peer):
+        peer.handshake()
+        peer.ack(peer.receive())
+        request = peer.receive()
+        send_redirect(peer, request, ports["new"], ports["old"])
+
+    def new_owner(peer):
+        hello(peer)
+        request = peer.receive()
+        peer.ack(request)
+        finish(peer)
+
+    with raw_server(new_owner) as ports["new"], raw_server(old_owner) as ports["old"]:
+        client = LatZero("latzero://worker-reader", "old", port=ports["old"])
+        try:
+            client.process.register(lambda: 1, name="job")
+            client.switch_pool("new", timeout=1)
+            assert stopped
+            assert all(not name.startswith("latzero-server-client-") for name in stopped)
+        finally:
+            client.disconnect()
+
+
+def test_redirect_reconnect_receiver_start_failure_closes_new_socket(monkeypatch):
+    ports = {}
+    receiver_count = []
+    original = threading.Thread.start
+
+    def start(thread):
+        if thread.name.startswith("latzero-server-client-start-fault"):
+            receiver_count.append(thread)
+            if len(receiver_count) == 2:
+                raise RuntimeError("Injected owner receiver startup fault")
+        return original(thread)
+
+    def router(peer):
+        hello(peer)
+        request = peer.receive()
+        send_redirect(peer, request, ports["owner"], ports["router"])
+
+    def owner(peer):
+        assert peer.receive() is None
+
+    clients = capture_client(monkeypatch)
+    with raw_server(owner) as ports["owner"], raw_server(router) as ports["router"]:
+        monkeypatch.setattr(threading.Thread, "start", start)
+        with pytest.raises(RuntimeError, match="startup fault"):
+            LatZero("latzero://start-fault", "pool", port=ports["router"])
+        client = clients[0]
+        assert client._disconnected
+        assert client._sock is None
+        assert not client._pending
+        assert not client._pending_kinds
+        receiver_count[0].join(timeout=1)
+        assert not receiver_count[0].is_alive()
+        assert receiver_count[1].ident is None
+        for thread in client._callbacks._threads:
+            thread.join(timeout=1)
+            assert not thread.is_alive()
