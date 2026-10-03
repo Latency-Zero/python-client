@@ -258,3 +258,27 @@ def test_process_drain_startup_failure_cleans_worker_threads(monkeypatch):
         backend.start(WorkerContext(ResultClient(), lambda: 1, "worker:job", "pool"), 1, 2)
     assert backend.active_count == 0
     assert not backend.submit("one", "caller", {})
+
+
+@pytest.mark.parametrize("kind", list(WorkerKind))
+def test_detached_context_cannot_start_queued_effects_or_admit_new_work(kind):
+    client = ResultClient()
+    effects = []
+    pool = IncomingWorkerPool(client, lambda: effects.append("executed"), "worker:job", "pool",
+                              worker_kind=kind, min_workers=1, max_workers=1)
+    backend = pool._backend
+    try:
+        with backend._condition:
+            backend._paused = True
+            assert pool.submit("queued", "caller", {})
+            pool._ctx.active = False
+            backend._paused = False
+            workers = list(backend._workers)
+            backend._condition.notify_all()
+        for worker in workers:
+            assert worker.exited.wait(1)
+        assert effects == []
+        assert pool.active_count == 0
+        assert not pool.submit("new", "caller", {})
+    finally:
+        pool.stop()

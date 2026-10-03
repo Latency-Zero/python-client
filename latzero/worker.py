@@ -171,11 +171,11 @@ class _ThreadWorker(Thread):
         try:
             while True:
                 with backend._condition:
-                    while not backend._stopped and not self.retire.is_set():
+                    while not backend._stopped and backend._ctx.active and not self.retire.is_set():
                         if backend._work_queue and not backend._paused:
                             break
                         backend._condition.wait()
-                    if backend._stopped or self.retire.is_set():
+                    if backend._stopped or not backend._ctx.active or self.retire.is_set():
                         return
                     task = backend._work_queue.popleft()
                     backend._running += 1
@@ -184,7 +184,7 @@ class _ThreadWorker(Thread):
         finally:
             with backend._condition:
                 backend._workers = [worker for worker in backend._workers if worker is not self]
-                if not backend._stopped:
+                if not backend._stopped and backend._ctx.active:
                     backend.scale_to(backend._target)
                 self.exited.set()
                 backend._condition.notify_all()

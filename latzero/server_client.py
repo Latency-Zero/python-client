@@ -297,10 +297,17 @@ class LatZero:
                         deadline: float, redirect: Optional[_PoolRedirect] = None) -> None:
         visited = {self._endpoint_key(endpoint, pool)}
         hops = 0
+        routing = None
         while True:
             if redirect is not None:
                 if redirect.manager is not None:
                     redirect.manager.destroy_all(timeout=0)
+                metadata = redirect.metadata
+                current_routing = tuple(metadata[name] for name in (
+                    "cluster_id", "pod_count", "router_host", "router_port", "router_ws_port"))
+                if routing is not None and current_routing != routing:
+                    raise ServerProtocolError("Pool redirect routing metadata changed")
+                routing = current_routing
                 target = (redirect.metadata["host"], redirect.metadata["port"])
                 key = self._endpoint_key(target, pool)
                 if hops >= self._max_redirect_hops:
