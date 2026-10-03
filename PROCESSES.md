@@ -48,15 +48,28 @@ client.process.register(multiply)             # name inferred: "multiply"
 client.process.register(multiply, name="mul") # explicit override
 ```
 
-### Async functions
+### Execution and Bounds
+
+Process names are routing identifiers, not operating-system process boundaries.
+All current `WorkerKind` backends execute synchronous functions in local threads
+and share the GIL. The legacy `PROCESS`/`ADAPTIVE` backend names do not provide
+subprocess isolation or CPU-parallel execution. Coroutine callbacks are rejected
+at registration, and a returned awaitable becomes an application error.
 
 ```python
-@client.process.register
-async def slow_task(prompt):
-    await asyncio.sleep(1)
-    return f"done: {prompt}"
-# Async functions are automatically wrapped and run safely in the receiver thread.
+from latzero import WorkerKind
+
+client.process.register(
+    multiply, worker_kind=WorkerKind.THREAD,
+    min_workers=1, max_workers=4, max_queue_size=128,
+)
 ```
+
+Workers begin at `min_workers`; scaling changes actual execution concurrency.
+Metrics distinguish live `active_workers`, requested `worker_limit`, queued
+`queue_depth`, `running_count`, and `completed_count`. A retiring thread finishes
+its current function and stops before taking another task. A full queue returns
+`WorkerOverloadedError` through the normal application-error result path.
 
 > **Name inference rule** — the function's `__name__` is used automatically.
 > Anonymous lambdas must always receive an explicit `name=` argument.
@@ -87,12 +100,14 @@ result = caller.process.call("worker-1:slow_task", _timeout=10.0, prompt="hello"
 
 ```python
 # caller-1 triggers the work; the result arrives at logger-1 instead
-caller.process.call(
+accepted = caller.process.call(
     "worker-1:add",
     response_to="logger-1",   # result is delivered here, not to the caller
     x=3, y=4,
 )
-# Returns None immediately; "logger-1" receives an app_result push.
+# Returns acceptance metadata with accepted["request_id"], not completion.
+# "logger-1" receives a payload-only on_app_result hook whose payload
+# includes that origin request_id, value, and error.
 ```
 
 ---
@@ -141,6 +156,13 @@ client.process.unregister("add")
 
 > **Auto-cleanup** — all processes owned by a client are automatically
 > unregistered when the client disconnects.
+
+Re-registering a name replaces the function only after new workers are ready;
+explicit server rejection restores the previous function. Unregistering or
+switching pools quiesces old work and discards late replies. A successful switch
+clears the old process registrations rather than advertising them in the new
+pool. Running Python functions cannot be forcibly interrupted; another
+same-name replacement is rejected until previously retired workers finish.
 
 ---
 
@@ -196,13 +218,13 @@ caller.disconnect()
 ## Error Handling
 
 ```python
-from latzero.utils.exceptions import ServerProtocolError
+from latzero.utils.exceptions import ServerProtocolError, ServerTimeoutError
 
 try:
     result = caller.process.call("worker-1:add", x=1, y=2)
 except ServerProtocolError as e:
     print(f"Handler raised an error: {e}")
-except TimeoutError:
+except ServerTimeoutError:
     print("Process did not respond in time.")
 ```
 
@@ -211,14 +233,25 @@ except TimeoutError:
 | `process_not_found`     | No process with that ID is registered in the pool  |
 | `process_owner_offline` | The owning client disconnected before responding   |
 
+Direct/self calls return the raw handler value. Returning an application object
+such as `{"value": 1, "error": "data"}` does not reinterpret its fields. Raised
+handler exceptions, returned awaitables, and JSON-encoding failures instead
+produce the wire application result `{"value": null, "error": {...}}` and raise
+`ServerProtocolError` at the existing synchronous call boundary. Transport
+`error` messages remain distinct from these application results.
+
+The `_timeout` deadline includes sending and terminal completion. A timeout
+after acceptance is an uncertain execution outcome, not proof of cancellation;
+the client does not replay or automatically reconnect the call.
+
 ---
 
 ## API Reference
 
 | Method | Description |
 |---|---|
-| `client.process.register(fn, *, name=None)` | Register a function. Works as decorator or direct call. |
+| `client.process.register(fn, *, name=None, worker_kind=WorkerKind.THREAD, min_workers=1, max_workers=10, max_queue_size=128)` | Register a synchronous function. Works as decorator or direct call. |
 | `client.process.unregister(name)` | Remove a process registration. |
-| `client.process.call(process_id, response_to=None, _timeout=5.0, **data)` | Call one process. Blocking unless `response_to` is set. |
+| `client.process.call(process_id, response_to=None, _timeout=5.0, **data)` | Return terminal value for direct/self routing, or acceptance metadata for an explicit third-party recipient. |
 | `client.process.broadcast(process_name, response_to=None, **data)` | Call all processes with matching short name. |
 | `client.process.list(pattern=None)` | List registered processes, optionally filtered by owner prefix. |

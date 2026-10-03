@@ -3,13 +3,21 @@ Async wrappers for the server-backed LatZero client.
 """
 
 import asyncio
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..server_client import LatZero, ServerNamespacedClient
 
 
+async def _run_in_thread(fn, *args, **kwargs):
+    return await asyncio.get_running_loop().run_in_executor(None, partial(fn, *args, **kwargs))
+
+
 class AsyncLatZero:
-    """Async wrapper around the server-backed LatZero client."""
+    """Executor facade for the synchronous daemon client.
+
+    Construction still connects synchronously; callbacks must be synchronous.
+    """
 
     __slots__ = ("_client",)
 
@@ -21,6 +29,11 @@ class AsyncLatZero:
         host: str = "127.0.0.1",
         port: int = 14130,
         timeout: float = 5.0,
+        *,
+        callback_workers: int = 4,
+        callback_queue_size: int = 128,
+        max_pending_requests: int = 256,
+        max_frame_bytes: int = 1024 * 1024,
     ):
         self._client = LatZero(
             dsn=dsn,
@@ -29,6 +42,10 @@ class AsyncLatZero:
             host=host,
             port=port,
             timeout=timeout,
+            callback_workers=callback_workers,
+            callback_queue_size=callback_queue_size,
+            max_pending_requests=max_pending_requests,
+            max_frame_bytes=max_frame_bytes,
         )
 
     async def __aenter__(self) -> "AsyncLatZero":
@@ -39,10 +56,10 @@ class AsyncLatZero:
         return False
 
     async def switch_pool(self, pool: str, auth_token: Optional[str] = None, timeout: float = 5.0) -> None:
-        await asyncio.to_thread(self._client.switch_pool, pool, auth_token, timeout)
+        await _run_in_thread(self._client.switch_pool, pool, auth_token, timeout)
 
     async def disconnect(self) -> None:
-        await asyncio.to_thread(self._client.disconnect)
+        await _run_in_thread(self._client.disconnect)
 
     async def set(
         self,
@@ -51,40 +68,40 @@ class AsyncLatZero:
         auto_clean: Optional[int] = None,
         persistent: bool = False,
     ) -> None:
-        await asyncio.to_thread(self._client.set, key, value, auto_clean, persistent)
+        await _run_in_thread(self._client.set, key, value, auto_clean, persistent)
 
     async def get(self, key: str, default: Any = None) -> Any:
-        return await asyncio.to_thread(self._client.get, key, default)
+        return await _run_in_thread(self._client.get, key, default)
 
     async def delete(self, key: str) -> bool:
-        return await asyncio.to_thread(self._client.delete, key)
+        return await _run_in_thread(self._client.delete, key)
 
     async def exists(self, key: str) -> bool:
-        return await asyncio.to_thread(self._client.exists, key)
+        return await _run_in_thread(self._client.exists, key)
 
     async def keys(self, pattern: Optional[str] = None) -> List[str]:
-        return await asyncio.to_thread(self._client.keys, pattern)
+        return await _run_in_thread(self._client.keys, pattern)
 
     async def clients(self) -> List[str]:
-        return await asyncio.to_thread(self._client.clients)
+        return await _run_in_thread(self._client.clients)
 
     async def mset(self, data: dict, auto_clean: Optional[int] = None, persistent: bool = False) -> None:
-        await asyncio.to_thread(self._client.mset, data, auto_clean, persistent)
+        await _run_in_thread(self._client.mset, data, auto_clean, persistent)
 
     async def mget(self, keys: List[str]) -> Dict[str, Any]:
-        return await asyncio.to_thread(self._client.mget, keys)
+        return await _run_in_thread(self._client.mget, keys)
 
     async def delete_many(self, keys: List[str]) -> int:
-        return await asyncio.to_thread(self._client.delete_many, keys)
+        return await _run_in_thread(self._client.delete_many, keys)
 
     async def scan(self, cursor: int = 0, count: int = 100) -> Tuple[int, List[str]]:
-        return await asyncio.to_thread(self._client.scan, cursor, count)
+        return await _run_in_thread(self._client.scan, cursor, count)
 
     async def subscribe_buffer(self, key: str) -> None:
-        await asyncio.to_thread(self._client.subscribe_buffer, key)
+        await _run_in_thread(self._client.subscribe_buffer, key)
 
     async def unsubscribe_buffer(self, key: str) -> None:
-        await asyncio.to_thread(self._client.unsubscribe_buffer, key)
+        await _run_in_thread(self._client.unsubscribe_buffer, key)
 
     async def call_app(
         self,
@@ -94,7 +111,7 @@ class AsyncLatZero:
         response_to: Optional[str] = None,
         **data,
     ):
-        return await asyncio.to_thread(
+        return await _run_in_thread(
             self._client.call_app,
             target_client_id,
             event,
@@ -104,7 +121,7 @@ class AsyncLatZero:
         )
 
     async def emit_app(self, target_client_id: str, event: str, response_to: Optional[str] = None, **data) -> None:
-        await asyncio.to_thread(self._client.emit_app, target_client_id, event, response_to, **data)
+        await _run_in_thread(self._client.emit_app, target_client_id, event, response_to, **data)
 
     def on(self, event: str, callback) -> None:
         self._client.on(event, callback)
@@ -140,16 +157,16 @@ class AsyncServerNamespacedClient:
         auto_clean: Optional[int] = None,
         persistent: bool = False,
     ) -> None:
-        await asyncio.to_thread(self._client.set, key, value, auto_clean, persistent)
+        await _run_in_thread(self._client.set, key, value, auto_clean, persistent)
 
     async def get(self, key: str, default: Any = None) -> Any:
-        return await asyncio.to_thread(self._client.get, key, default)
+        return await _run_in_thread(self._client.get, key, default)
 
     async def delete(self, key: str) -> bool:
-        return await asyncio.to_thread(self._client.delete, key)
+        return await _run_in_thread(self._client.delete, key)
 
     async def exists(self, key: str) -> bool:
-        return await asyncio.to_thread(self._client.exists, key)
+        return await _run_in_thread(self._client.exists, key)
 
     async def keys(self, pattern: Optional[str] = None) -> List[str]:
-        return await asyncio.to_thread(self._client.keys, pattern)
+        return await _run_in_thread(self._client.keys, pattern)

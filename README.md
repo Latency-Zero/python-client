@@ -83,6 +83,19 @@ Server mode uses JSON-over-TCP on `127.0.0.1:14130` by default, supports named
 open or auth-guarded pools, explicit buffer subscriptions, targeted app calls,
 and optional persistent buffers. Server mode values must be JSON-serializable.
 
+### Daemon Stabilization Notes
+
+- Handler and hook callbacks execute on bounded local thread queues, not on the TCP receive thread. Callback exceptions are isolated; synchronous nested requests can continue receiving ACKs and results.
+- All worker kinds, including the legacy `WorkerKind.PROCESS` and `ADAPTIVE` names, execute in threads in this release. They share memory and the GIL; there is no subprocess isolation or CPU-parallel process pool.
+- `LatZero(..., callback_workers=4, callback_queue_size=128, max_pending_requests=256, max_frame_bytes=1048576)` exposes protective limits. `process.register(..., max_queue_size=128)` bounds each process backlog. Worker overload produces an application error; a notification queue overflow closes the connection rather than silently dropping frames.
+- Request timeouts are fractional seconds and cover send-lock admission, socket sending, ACK, and terminal completion with one monotonic deadline. A partially sent frame fails the connection. Timeout after acceptance does not prove that the handler had no effects; requests are not replayed or automatically reconnected.
+- Direct/self `call_app` and `process.call` return the handler value and raise `ServerProtocolError` for application errors, as before. A handler returning a dictionary with `value` and `error` still returns that dictionary unchanged. An unserializable handler result is a JSON-safe application error.
+- Explicit third-party calls now return acceptance metadata, including `request_id`, rather than the former request-ID string (`call_app`) or `None` (`process.call`). `on_app_result` remains payload-only; the server adds the origin `request_id` for correlation. A `response_to` equal to the calling client still waits for the terminal result.
+- Re-registration replaces the function and quiesces its old workers. A successful pool switch unregisters and clears old-pool processes; register them explicitly in the new pool. Running Python functions cannot be forcibly killed, but late replies are fenced to their original registration and connection/pool generation. Further same-name replacement is rejected while older retired workers still execute.
+- `AsyncLatZero` remains an executor facade with synchronous construction. It uses Python 3.8-compatible executor APIs. Coroutine callbacks and returned awaitables are explicitly unsupported; native async handler execution is not introduced here.
+
+The standalone shared-memory measurements below are not daemon performance evidence.
+
 ## Quick Start
 
 ### Creating a Pool

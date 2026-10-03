@@ -3,7 +3,10 @@ Server-backed LatZero client for the local TCP server mode.
 """
 
 import json
+import logging
+import math
 import queue
+import select
 import socket
 import threading
 import time
@@ -15,7 +18,11 @@ from .process_proxy import ProcessProxy
 from .worker import (
     IncomingWorkerPool,
     WorkerKind,
+    _application_error,
+    _call_sync,
     _default_send_result,
+    _json_result_value,
+    _validate_callback,
 )
 from .utils.exceptions import (
     AuthenticationError,
@@ -26,12 +33,76 @@ from .utils.exceptions import (
 )
 
 
+_logger = logging.getLogger(__name__)
+
+
 def _ensure_jsonable(value: Any) -> None:
     """Raise when a server-mode value cannot be encoded as JSON."""
     try:
-        json.dumps(value)
-    except TypeError as exc:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
         raise TypeError("Server mode only supports JSON-serializable values") from exc
+
+
+class _CallbackExecutor:
+    """Directly consumed bounded callback queue, without an executor backlog."""
+
+    def __init__(self, workers: int, capacity: int, client_id: str) -> None:
+        self._condition = threading.Condition()
+        self._jobs = queue.Queue(maxsize=capacity)
+        self._closed = False
+        self._threads: List[threading.Thread] = []
+        try:
+            for index in range(workers):
+                thread = threading.Thread(target=self._run, daemon=True,
+                                          name=f"latzero-callback-{client_id}-{index}")
+                thread.start()
+                self._threads.append(thread)
+        except BaseException:
+            self.stop()
+            raise
+
+    def submit(self, callback: Callable, *args) -> bool:
+        with self._condition:
+            if self._closed:
+                return False
+            try:
+                self._jobs.put_nowait((callback, args))
+            except queue.Full:
+                return False
+            self._condition.notify()
+            return True
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while self._jobs.empty() and not self._closed:
+                    self._condition.wait()
+                if self._jobs.empty():
+                    return
+                callback, args = self._jobs.get_nowait()
+            try:
+                _call_sync(callback, *args)
+            except BaseException:
+                _logger.debug("Daemon callback failed", exc_info=True)
+            finally:
+                self._jobs.task_done()
+                del callback, args
+
+    def stop(self, timeout: float = 0.5, final_callback: Optional[Callable] = None) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._condition:
+            if not self._closed:
+                self._closed = True
+                while not self._jobs.empty():
+                    self._jobs.get_nowait()
+                    self._jobs.task_done()
+                if final_callback is not None:
+                    self._jobs.put_nowait((final_callback, ()))
+                self._condition.notify_all()
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 class LatZero:
@@ -52,6 +123,16 @@ class LatZero:
         "_sock",
         "_reader",
         "_send_lock",
+        "_state_lock",
+        "_state_changed",
+        "_lifecycle_lock",
+        "_generation",
+        "_closed_event",
+        "_closing",
+        "_switch_target",
+        "_callbacks",
+        "_max_pending",
+        "_max_frame_bytes",
         "_pending",
         "_receiver_thread",
         "_running",
@@ -61,6 +142,7 @@ class LatZero:
         "_event_handlers",
         "_processes",
         "_replica_manager",
+        "_retired_pools",
         "_metrics_push_thread",
         "process",
     )
@@ -73,10 +155,21 @@ class LatZero:
         host: str = "127.0.0.1",
         port: int = 14130,
         timeout: float = 5.0,
+        *,
+        callback_workers: int = 4,
+        callback_queue_size: int = 128,
+        max_pending_requests: int = 256,
+        max_frame_bytes: int = 1024 * 1024,
     ):
         parsed = urlparse(dsn)
         if parsed.scheme != "latzero" or not parsed.netloc:
             raise ValueError("DSN must look like latzero://client-id")
+        for name, value in (("callback_workers", callback_workers),
+                            ("callback_queue_size", callback_queue_size),
+                            ("max_pending_requests", max_pending_requests),
+                            ("max_frame_bytes", max_frame_bytes)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
 
         self._client_id = parsed.netloc
         self._pool_name = pool
@@ -85,7 +178,16 @@ class LatZero:
         self._port = port
         self._sock = None
         self._reader = None
-        self._send_lock = threading.Lock()
+        self._send_lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._state_changed = threading.Condition(self._state_lock)
+        self._lifecycle_lock = threading.RLock()
+        self._generation = 0
+        self._closed_event = threading.Event()
+        self._closing = False
+        self._switch_target = None
+        self._max_pending = max_pending_requests
+        self._max_frame_bytes = max_frame_bytes
         self._pending: Dict[str, "queue.Queue[dict]"] = {}
         self._receiver_thread = None
         self._running = False
@@ -95,16 +197,24 @@ class LatZero:
         self._event_handlers: Dict[str, List[Callable]] = {}
         self._processes: Dict[str, Callable] = {}
         self._replica_manager: Optional["ReplicaManager"] = None
+        self._retired_pools: List[IncomingWorkerPool] = []
         self._metrics_push_thread: Optional[threading.Thread] = None
         self.process = ProcessProxy(self)
-
-        self._connect(timeout=timeout)
-        self._emit("on_connect", self._pool_name)
+        self._callbacks = _CallbackExecutor(callback_workers, callback_queue_size, self._client_id)
+        try:
+            self._connect(timeout=timeout)
+        except BaseException:
+            self._close_connection("Client handshake failed")
+            raise
+        if self._hooks.get("on_connect"):
+            self._callbacks.submit(self._emit, "on_connect", self._pool_name)
 
     def _connect(self, timeout: float = 5.0) -> None:
+        deadline = self._deadline(timeout)
         try:
-            self._sock = socket.create_connection((self._host, self._port), timeout=timeout)
-            self._reader = self._sock.makefile("rb")
+            self._sock = socket.create_connection((self._host, self._port),
+                                                  timeout=self._remaining(deadline))
+            self._sock.setblocking(False)
         except OSError as exc:
             raise ServerConnectionError(
                 f"Could not connect to latzero server at {self._host}:{self._port}"
@@ -118,24 +228,26 @@ class LatZero:
         )
         self._receiver_thread.start()
 
-        self._request("hello", payload={"client_id": self._client_id}, pool=None, timeout=timeout)
-        self._join_pool(self._pool_name, self._auth_token, timeout=timeout)
-
-        # Clear socket timeout so the receiver loop can block indefinitely.
-        # Request-level timeouts are handled by _wait_for_message via queue.get().
-        self._sock.settimeout(None)
+        self._request("hello", payload={"client_id": self._client_id}, deadline=deadline)
+        self._join_pool(self._pool_name, self._auth_token, deadline=deadline)
 
     def _start_metrics_push(self) -> None:
         """Start a background thread that periodically sends worker metrics
         to the server and runs local auto-scaling checks."""
-        if self._metrics_push_thread is not None and self._metrics_push_thread.is_alive():
-            return
-        self._metrics_push_thread = threading.Thread(
-            target=self._metrics_push_loop,
-            daemon=True,
-            name=f"latzero-metrics-push-{self._client_id}",
-        )
-        self._metrics_push_thread.start()
+        with self._state_lock:
+            self._check_connected()
+            if self._metrics_push_thread is not None and self._metrics_push_thread.is_alive():
+                return
+            self._metrics_push_thread = threading.Thread(
+                target=self._metrics_push_loop,
+                daemon=True,
+                name=f"latzero-metrics-push-{self._client_id}",
+            )
+            try:
+                self._metrics_push_thread.start()
+            except BaseException:
+                self._metrics_push_thread = None
+                raise
 
     def _metrics_push_loop(self) -> None:
         """
@@ -143,8 +255,7 @@ class LatZero:
           1. Run local auto-scaling on each worker pool.
           2. Push aggregate metrics to the server (``worker_metrics``).
         """
-        while self._running and not self._disconnected:
-            time.sleep(1.0)
+        while not self._closed_event.wait(1.0):
             try:
                 # Local auto-scaling
                 if self._replica_manager is not None:
@@ -162,7 +273,8 @@ class LatZero:
             except Exception:
                 pass
 
-    def _join_pool(self, pool: str, auth_token: Optional[str], timeout: float = 5.0) -> None:
+    def _join_pool(self, pool: str, auth_token: Optional[str], timeout: float = 5.0,
+                   deadline: Optional[float] = None) -> None:
         self._request(
             "join_pool",
             pool=pool,
@@ -172,6 +284,7 @@ class LatZero:
                 "auth_token": auth_token,
             },
             timeout=timeout,
+            deadline=deadline,
         )
         self._pool_name = pool
         self._auth_token = auth_token
@@ -184,7 +297,7 @@ class LatZero:
         return False
 
     def __del__(self):
-        if not self._disconnected:
+        if not getattr(self, "_disconnected", True):
             try:
                 self.disconnect()
             except Exception:
@@ -199,17 +312,115 @@ class LatZero:
         return self._client_id
 
     def _check_connected(self) -> None:
-        if self._disconnected or not self._running or self._sock is None:
-            raise PoolDisconnectedError("Client is disconnected")
+        with self._state_lock:
+            if self._disconnected or not self._running or self._sock is None:
+                raise PoolDisconnectedError("Client is disconnected")
 
     def _next_request_id(self) -> str:
         return str(uuid.uuid4())
 
-    def _send_message(self, message: dict) -> None:
-        encoded = (json.dumps(message, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
-        with self._send_lock:
-            assert self._sock is not None
-            self._sock.sendall(encoded)
+    @staticmethod
+    def _deadline(timeout: float) -> float:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a positive finite number of seconds")
+        return time.monotonic() + timeout
+
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ServerTimeoutError("Request deadline expired")
+        return remaining
+
+    def _send_message(self, message: dict, deadline: Optional[float] = None,
+                       generation: Optional[int] = None, worker_context=None) -> bool:
+        if deadline is None:
+            deadline = self._deadline(5.0)
+        encoded = (json.dumps(message, separators=(",", ":"), ensure_ascii=True,
+                              allow_nan=False) + "\n").encode("utf-8")
+        if len(encoded) > self._max_frame_bytes:
+            raise ServerProtocolError("Outgoing frame exceeds max_frame_bytes")
+        if generation is not None and message.get("type") == "app_result":
+            while True:
+                with self._state_changed:
+                    while generation == self._generation and self._closing and not self._disconnected:
+                        self._state_changed.wait(timeout=self._remaining(deadline))
+                    if generation != self._generation or self._disconnected:
+                        return False
+                    if worker_context is not None and not worker_context.active:
+                        return False
+                if not self._send_lock.acquire(timeout=min(0.1, self._remaining(deadline))):
+                    continue
+                with self._state_lock:
+                    if self._closing:
+                        self._send_lock.release()
+                        continue
+                break
+        elif not self._send_lock.acquire(timeout=self._remaining(deadline)):
+            raise ServerTimeoutError("Timed out waiting to send a server request")
+        failed = None
+        try:
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return False
+                if worker_context is not None and not worker_context.active:
+                    return False
+                if (generation is not None and self._closing
+                        and message.get("type") not in {"switch_pool", "leave_pool", "app_result"}):
+                    raise PoolDisconnectedError("Client is changing pools or disconnecting")
+                self._check_connected()
+                sock = self._sock
+            view = memoryview(encoded)
+            while view:
+                try:
+                    if self._closed_event.is_set():
+                        raise PoolDisconnectedError("Client is disconnected")
+                    _, writable, exceptional = select.select([], [sock], [sock],
+                                                               min(0.1, self._remaining(deadline)))
+                    if exceptional:
+                        raise OSError("Socket failed while sending")
+                    if not writable:
+                        continue
+                    with self._state_lock:
+                        if ((generation is not None and generation != self._generation)
+                                or (worker_context is not None and not worker_context.active)):
+                            if len(view) != len(encoded):
+                                raise OSError("Pool generation changed during a partial send")
+                            return False
+                        written = sock.send(view)
+                    if written == 0:
+                        raise OSError("Socket closed while sending")
+                    view = view[written:]
+                except (BlockingIOError, InterruptedError):
+                    continue
+        except ServerTimeoutError as exc:
+            failed = exc
+            raise
+        except (OSError, ValueError) as exc:
+            failed = exc
+            raise ServerConnectionError("Connection failed while sending a server request") from exc
+        finally:
+            self._send_lock.release()
+            if failed is not None:
+                # A partially sent frame must never be reused on this connection.
+                self._close_connection("Connection failed while sending", deadline=deadline)
+        return True
+
+    def _new_pending(self, allow_closing: bool = False) -> Tuple[str, "queue.Queue[dict]", int, str]:
+        with self._state_lock:
+            self._check_connected()
+            if self._closing and not allow_closing:
+                raise PoolDisconnectedError("Client is changing pools or disconnecting")
+            if len(self._pending) >= self._max_pending:
+                raise ServerProtocolError("Too many pending server requests")
+            request_id = self._next_request_id()
+            pending: "queue.Queue[dict]" = queue.Queue(maxsize=4)
+            self._pending[request_id] = pending
+            return request_id, pending, self._generation, self._pool_name
+
+    def _remove_pending(self, request_id: str) -> None:
+        with self._state_lock:
+            self._pending.pop(request_id, None)
 
     def _request(
         self,
@@ -217,49 +428,56 @@ class LatZero:
         payload: Optional[dict] = None,
         pool: Optional[str] = None,
         timeout: float = 5.0,
+        *,
+        deadline: Optional[float] = None,
+        allow_closing: bool = False,
     ) -> dict:
-        self._check_connected()
-        request_id = self._next_request_id()
-        pending: "queue.Queue[dict]" = queue.Queue()
-        self._pending[request_id] = pending
-        self._send_message(
-            {
+        if deadline is None:
+            deadline = self._deadline(timeout)
+        request_id, pending, generation, current_pool = self._new_pending(allow_closing)
+        try:
+            if msg_type == "switch_pool":
+                with self._state_lock:
+                    self._switch_target = (request_id, pool, (payload or {}).get("auth_token"))
+            if not self._send_message({
                 "type": msg_type,
                 "request_id": request_id,
                 "client_id": self._client_id,
-                "pool": pool if pool is not None else self._pool_name,
+                "pool": pool if pool is not None else current_pool,
                 "payload": payload or {},
-            }
-        )
-        try:
-            return self._wait_for_message(request_id, timeout, {"ack"})
+            }, deadline=deadline, generation=generation):
+                raise PoolDisconnectedError("Request belongs to an old pool generation")
+            return self._wait_for_message(request_id, expected_types={"ack"},
+                                          deadline=deadline, pending=pending)
         finally:
-            self._pending.pop(request_id, None)
+            self._remove_pending(request_id)
+            if msg_type == "switch_pool":
+                with self._state_lock:
+                    self._switch_target = None
 
-    def _wait_for_message(self, request_id: str, timeout: float, expected_types: set) -> dict:
-        pending = self._pending.get(request_id)
+    def _wait_for_message(self, request_id: str, timeout: float = 5.0,
+                          expected_types: Optional[set] = None, *,
+                          deadline: Optional[float] = None,
+                          pending: Optional["queue.Queue[dict]"] = None) -> dict:
+        if pending is None:
+            with self._state_lock:
+                pending = self._pending.get(request_id)
         if pending is None:
             raise ServerProtocolError(f"Unknown pending request: {request_id}")
-
-        deadline = time.time() + timeout
-        buffered: List[dict] = []
+        if deadline is None:
+            deadline = self._deadline(timeout)
+        expected_types = expected_types or {"ack"}
 
         while True:
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                raise ServerTimeoutError(f"Timed out waiting for server response: {request_id}")
             try:
-                reply = pending.get(timeout=remaining)
+                reply = pending.get(timeout=self._remaining(deadline))
             except queue.Empty as exc:
                 raise ServerTimeoutError(f"Timed out waiting for server response: {request_id}") from exc
 
             if reply.get("type") == "error":
                 self._raise_server_error(reply)
             if reply.get("type") in expected_types:
-                for item in buffered:
-                    pending.put(item)
                 return reply
-            buffered.append(reply)
 
     def _raise_server_error(self, message: dict) -> None:
         payload = message.get("payload") or {}
@@ -267,48 +485,110 @@ class LatZero:
         text = payload.get("message", "Unknown server error")
         if code == "auth_failed":
             raise AuthenticationError(text)
-        if code in {"timeout", "connection_closed"}:
+        if code == "connection_closed":
+            raise PoolDisconnectedError(text)
+        if code == "timeout":
             raise ServerTimeoutError(text)
         raise ServerProtocolError(f"{code}: {text}")
 
     def _receiver_loop(self) -> None:
+        with self._state_lock:
+            sock = self._sock
+        buffer = bytearray()
         try:
-            while self._running and self._reader is not None:
+            while not self._closed_event.is_set():
                 try:
-                    raw = self._reader.readline()
-                except (socket.timeout, TimeoutError):
+                    readable, _, exceptional = select.select([sock], [], [sock], 0.2)
+                    if exceptional:
+                        break
+                    if not readable:
+                        continue
+                    raw = sock.recv(65536)
+                except (BlockingIOError, InterruptedError):
                     continue
-                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                except (OSError, ValueError):
                     break
                 if not raw:
                     break
-                message = json.loads(raw.decode("utf-8").strip())
-                request_id = message.get("request_id")
-                mtype = message.get("type")
-                pending_queue = self._pending.get(request_id) if request_id else None
-                if pending_queue is not None and mtype in {"ack", "error", "app_result"}:
-                    pending_queue.put(message)
-                else:
-                    self._dispatch_message(message)
-        except Exception as exc:
-            import traceback
-            traceback.print_exc()
+                buffer.extend(raw)
+                del raw
+                while True:
+                    end = buffer.find(b"\n")
+                    if end < 0:
+                        if len(buffer) > self._max_frame_bytes:
+                            raise ServerProtocolError("Incoming frame exceeds max_frame_bytes")
+                        break
+                    if end + 1 > self._max_frame_bytes:
+                        raise ServerProtocolError("Incoming frame exceeds max_frame_bytes")
+                    frame = bytes(buffer[:end])
+                    del buffer[:end + 1]
+                    message = json.loads(frame.decode("utf-8"))
+                    if (not isinstance(message, dict) or not isinstance(message.get("type"), str)
+                            or (message.get("payload") is not None and not isinstance(message["payload"], dict))
+                            or (message.get("request_id") is not None and not isinstance(message["request_id"], str))):
+                        raise ServerProtocolError("Invalid server message")
+                    request_id = message.get("request_id")
+                    with self._state_lock:
+                        if (message["type"] == "ack" and self._switch_target is not None
+                                and self._switch_target[0] == request_id):
+                            # Commit affinity before reading frames following the switch ACK.
+                            self._generation += 1
+                            self._pool_name = self._switch_target[1]
+                            self._auth_token = self._switch_target[2]
+                            self._replica_manager = None
+                            for name in self._processes:
+                                self._event_handlers.pop(f"{self._client_id}:{name}", None)
+                            self._processes.clear()
+                            self._fail_pending("Pool membership changed", keep=request_id)
+                            self._closing = False
+                            self._state_changed.notify_all()
+                        pending_queue = self._pending.get(request_id) if request_id else None
+                        generation = self._generation
+                        current_pool = self._pool_name
+                    if pending_queue is not None and message["type"] in {"ack", "error", "app_result"}:
+                        pending_queue.put_nowait(message)
+                    elif message["type"] not in {"ack", "error"}:
+                        self._dispatch_message(message, generation, current_pool)
+                    del message, frame, pending_queue
+        except Exception:
+            _logger.debug("Daemon receive loop failed", exc_info=True)
         finally:
-            self._running = False
-            for pending in list(self._pending.values()):
-                pending.put(
-                    {
-                        "type": "error",
-                        "payload": {
-                            "code": "connection_closed",
-                            "message": "Connection to latzero server was closed",
-                        },
-                    }
-                )
+            self._close_connection("Connection to latzero server was closed")
 
-    def _dispatch_message(self, message: dict) -> None:
-        if not self._dispatch_enabled:
+    def _dispatch_message(self, message: dict, generation: Optional[int] = None,
+                          pool_name: Optional[str] = None) -> None:
+        """Reader-side admission only; no user callback or socket write here."""
+        with self._state_lock:
+            if generation is None:
+                generation = self._generation
+            if pool_name is None:
+                pool_name = self._pool_name
+            if self._closing or not self._dispatch_enabled:
+                return
+            manager = self._replica_manager
+        incoming_pool = message.get("pool") or pool_name
+        if incoming_pool != pool_name:
             return
+        if message.get("type") == "call_app" and manager is not None:
+            payload = message.get("payload") or {}
+            pool = manager.get_pool(payload.get("event", ""))
+            if pool is not None and pool.submit(message.get("request_id"), message.get("client_id", ""),
+                                                payload.get("data", {})):
+                return
+            if pool is not None:
+                error = {"type": "WorkerOverloadedError", "message": "Handler queue is full"}
+                if self._callbacks.submit(self._send_application_result, message, None, error,
+                                          generation, incoming_pool):
+                    return
+                raise ServerProtocolError("Callback queue is full")
+        if not self._callbacks.submit(self._run_dispatch, message, generation, incoming_pool):
+            # Notifications are not lossy: fail the connection if they cannot be admitted.
+            raise ServerProtocolError("Callback queue is full")
+
+    def _run_dispatch(self, message: dict, generation: int, pool_name: str) -> None:
+        with self._state_lock:
+            if generation != self._generation or self._closing or not self._dispatch_enabled:
+                return
 
         msg_type = message.get("type")
         payload = message.get("payload") or {}
@@ -333,7 +613,7 @@ class LatZero:
             return
 
         if msg_type == "call_app":
-            self._handle_incoming_app_call(message, payload)
+            self._handle_incoming_app_call(message, payload, generation, pool_name)
             return
 
         if msg_type == "app_result":
@@ -345,123 +625,202 @@ class LatZero:
             process_name = payload.get("process_name")
             count = payload.get("count", 1)
             if self._replica_manager is None:
-                self._replica_manager = ReplicaManager(self)
+                return
             if action == "up":
                 self._replica_manager.scale_up(process_name, count)
             elif action == "down":
                 self._replica_manager.scale_down(process_name, count)
             return
 
-    def _handle_incoming_app_call(self, message: dict, payload: dict) -> None:
-        """Route an incoming ``call_app`` to the appropriate worker pool."""
+    def _handle_incoming_app_call(self, message: dict, payload: dict,
+                                   generation: int, pool_name: str) -> None:
+        """Execute fallback handlers on a callback worker, never the reader."""
         event = payload.get("event", "")
-        request_id = message.get("request_id")
-        caller_client_id = message.get("client_id", "")
         data = payload.get("data", {})
-
-        # Check if we have a worker pool for this event (compound key like "client-1:add")
-        if self._replica_manager is not None:
-            pool = self._replica_manager.get_pool(event)
-            if pool is not None:
-                pool.submit(request_id, caller_client_id, data)
-                return
-
-        # Fall back to non-scalable event handler (existing behavior)
         try:
-            result = self._invoke_event_handlers(event, data, expect_result=True)
-            response_payload = {"value": result, "error": None}
-        except Exception as exc:
-            response_payload = {
-                "value": None,
-                "error": {
-                    "type": type(exc).__name__,
-                    "message": str(exc),
-                },
-            }
+            result = _json_result_value(self, message.get("request_id"), pool_name,
+                                         self._invoke_event_handlers(event, data, expect_result=True))
+        except BaseException as exc:
+            self._send_application_result(message, None, _application_error(exc), generation, pool_name)
+        else:
+            self._send_application_result(message, result, None, generation, pool_name)
 
-        self._send_message(
-            {
-                "type": "app_result",
-                "request_id": request_id,
-                "client_id": self._client_id,
-                "pool": self._pool_name,
-                "payload": response_payload,
-            }
-        )
+    def _send_application_result(self, message: dict, value: Any, error: Optional[dict],
+                                  generation: int, pool_name: str) -> None:
+        _default_send_result(self, message.get("request_id"), message.get("client_id", ""),
+                             pool_name, value, error, generation)
+
+    def _send_worker_result(self, message: dict, context, deadline: Optional[float] = None) -> bool:
+        return self._send_message(message, generation=context.generation,
+                                  deadline=deadline, worker_context=context)
 
     def _invoke_event_handlers(self, event: str, data: dict, expect_result: bool = False):
-        handlers = self._event_handlers.get(event, [])
+        with self._state_lock:
+            handlers = list(self._event_handlers.get(event, []))
         result = None
         for handler in handlers:
-            result = handler(**data)
+            try:
+                result = _call_sync(handler, **data)
+            except BaseException:
+                if expect_result:
+                    raise
+                _logger.debug("Daemon event handler failed", exc_info=True)
         if expect_result:
             return result
         return None
 
     def on(self, event: str, callback: Callable) -> None:
-        self._hooks.setdefault(event, []).append(callback)
+        _validate_callback(callback)
+        with self._state_lock:
+            self._hooks.setdefault(event, []).append(callback)
 
     def off(self, event: str, callback: Optional[Callable] = None) -> None:
-        if event not in self._hooks:
-            return
-        if callback is None:
-            del self._hooks[event]
-        else:
-            self._hooks[event] = [handler for handler in self._hooks[event] if handler != callback]
+        with self._state_lock:
+            if event not in self._hooks:
+                return
+            if callback is None:
+                del self._hooks[event]
+            else:
+                self._hooks[event] = [handler for handler in self._hooks[event] if handler != callback]
 
     def _emit(self, event: str, *args, **kwargs) -> None:
-        for callback in self._hooks.get(event, []):
+        with self._state_lock:
+            callbacks = list(self._hooks.get(event, []))
+        for callback in callbacks:
             try:
-                callback(*args, **kwargs)
-            except Exception:
-                pass
+                _call_sync(callback, *args, **kwargs)
+            except BaseException:
+                _logger.debug("Daemon lifecycle hook failed", exc_info=True)
 
     def switch_pool(self, pool: str, auth_token: Optional[str] = None, timeout: float = 5.0) -> None:
-        self._request(
-            "switch_pool",
-            pool=pool,
-            payload={
-                "client_id": self._client_id,
-                "pool": pool,
-                "auth_token": auth_token,
-            },
-            timeout=timeout,
-        )
-        self._pool_name = pool
-        self._auth_token = auth_token
-
-    def disconnect(self) -> None:
-        if self._disconnected:
-            return
+        deadline = self._deadline(timeout)
+        if not self._lifecycle_lock.acquire(timeout=self._remaining(deadline)):
+            raise ServerTimeoutError("Timed out waiting for a client lifecycle transition")
+        manager = None
         try:
-            if self._running:
-                try:
-                    self._request("leave_pool", payload={}, timeout=1.0)
-                except Exception:
-                    pass
+            self._check_connected()
+            if pool == self._pool_name and auth_token == self._auth_token:
+                return
+            with self._state_lock:
+                self._closing = True
+                manager = self._replica_manager
+            # Finish any frame already in progress before sending the switch.
+            if not self._send_lock.acquire(timeout=self._remaining(deadline)):
+                self._close_connection("Pool switch could not quiesce socket writes", deadline=deadline)
+                raise ServerTimeoutError("Timed out quiescing socket writes")
+            self._send_lock.release()
+            if manager is not None:
+                manager.pause_all()
+            try:
+                self._request("switch_pool", pool=pool,
+                              payload={"client_id": self._client_id, "pool": pool,
+                                       "auth_token": auth_token},
+                              deadline=deadline, allow_closing=True)
+            except ServerTimeoutError:
+                # A lost switch ACK leaves membership uncertain, so do not reuse the socket.
+                self._close_connection("Pool switch timed out", deadline=deadline)
+                raise
+            except BaseException:
+                if manager is not None:
+                    manager.resume_all()
+                raise
+            else:
+                if manager is not None:
+                    manager.destroy_all(timeout=max(0.0, deadline - time.monotonic()))
         finally:
+            with self._state_lock:
+                self._closing = False
+                self._state_changed.notify_all()
+            self._lifecycle_lock.release()
+
+    def _fail_pending(self, reason: str, keep: Optional[str] = None) -> None:
+        with self._state_lock:
+            pending = [(key, value) for key, value in self._pending.items() if key != keep]
+            self._pending = {key: value for key, value in self._pending.items() if key == keep}
+        for _, inbox in pending:
+            error = {"type": "error", "payload": {"code": "connection_closed", "message": reason}}
+            try:
+                inbox.put_nowait(error)
+            except queue.Full:
+                # Keep definitive replies received before EOF, with room for
+                # a disconnect error if these were only duplicate ACKs.
+                replies = {}
+                while True:
+                    try:
+                        reply = inbox.get_nowait()
+                        replies.setdefault(reply.get("type"), reply)
+                    except queue.Empty:
+                        break
+                for reply in list(replies.values())[:3]:
+                    inbox.put_nowait(reply)
+                inbox.put_nowait(error)
+
+    def _close_connection(self, reason: str, deadline: Optional[float] = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + 0.5
+        with self._state_lock:
+            if self._disconnected:
+                return
             self._running = False
             self._disconnected = True
-            if self._replica_manager is not None:
-                self._replica_manager.destroy_all()
-            self._metrics_push_thread = None
-            # Shutdown first so receiver thread's readline() unblocks on Windows
+            self._closing = True
+            self._generation += 1
+            self._closed_event.set()
+            self._state_changed.notify_all()
+            manager = self._replica_manager
+            self._replica_manager = None
+            self._processes.clear()
+            self._event_handlers.clear()
+            pool_name = self._pool_name
+            self._fail_pending(reason)
+        # The writer observes _closed_event within one select slice; frames and
+        # socket teardown are serialized by the same lock.
+        with self._send_lock:
+            sock, self._sock = self._sock, None
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if manager is not None:
+            manager.destroy_all(timeout=max(0.0, deadline - time.monotonic()))
+        with self._state_lock:
+            retired, self._retired_pools = self._retired_pools, []
+        for pool in retired:
+            pool.stop(timeout=max(0.0, deadline - time.monotonic()))
+        self._callbacks.stop(timeout=max(0.0, deadline - time.monotonic()),
+                             final_callback=lambda: self._emit("on_disconnect", pool_name))
+        thread = self._metrics_push_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        self._metrics_push_thread = None
+
+    def disconnect(self) -> None:
+        deadline = time.monotonic() + 1.0
+        if not self._lifecycle_lock.acquire(timeout=self._remaining(deadline)):
+            self._close_connection("Client disconnected", deadline=deadline)
+            return
+        try:
+            if self._disconnected:
+                return
+            with self._state_lock:
+                self._closing = True
             try:
-                if self._sock is not None:
-                    self._sock.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-            try:
-                if self._reader is not None:
-                    self._reader.close()
-            except Exception:
-                pass
-            try:
-                if self._sock is not None:
-                    self._sock.close()
-            except Exception:
-                pass
-            self._emit("on_disconnect", self._pool_name)
+                try:
+                    self._request("leave_pool", payload={}, deadline=deadline, allow_closing=True)
+                except Exception:
+                    pass
+            finally:
+                self._close_connection("Client disconnected", deadline=deadline)
+        finally:
+            self._lifecycle_lock.release()
+        thread = self._receiver_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
 
     def set(
         self,
@@ -550,7 +909,9 @@ class LatZero:
 
     def on_event(self, event: str, **options):
         def decorator(func: Callable) -> Callable:
-            self._event_handlers.setdefault(event, []).append(func)
+            _validate_callback(func)
+            with self._state_lock:
+                self._event_handlers.setdefault(event, []).append(func)
             return func
 
         return decorator
@@ -599,32 +960,39 @@ class LatZero:
         response_to: Optional[str] = None,
         **data,
     ):
-        _ensure_jsonable(data)
-        request_id = self._next_request_id()
-        pending: "queue.Queue[dict]" = queue.Queue()
-        self._pending[request_id] = pending
-        self._send_message(
-            {
-                "type": "call_app",
-                "request_id": request_id,
-                "client_id": self._client_id,
-                "pool": self._pool_name,
-                "payload": {
-                    "target_client_id": target_client_id,
-                    "event": event,
-                    "data": data,
-                    "response_to": response_to,
-                    "timeout": timeout,
-                },
-            }
-        )
+        return self._call_remote("call_app", {
+            "target_client_id": target_client_id,
+            "event": event,
+            "data": data,
+            "response_to": response_to,
+            "timeout": timeout,
+        }, timeout, response_to)
+
+    def _call_remote(self, msg_type: str, payload: dict, timeout: float,
+                      response_to: Optional[str]):
+        deadline = self._deadline(timeout)
+        _ensure_jsonable(payload)
+        request_id, pending, generation, pool_name = self._new_pending()
         try:
-            self._wait_for_message(request_id, timeout, {"ack"})
+            if not self._send_message({"type": msg_type, "request_id": request_id,
+                                       "client_id": self._client_id, "pool": pool_name,
+                                       "payload": payload}, deadline=deadline, generation=generation):
+                raise PoolDisconnectedError("Call belongs to an old pool generation")
             if response_to and response_to != self._client_id:
-                return request_id
-            result = self._wait_for_message(request_id, timeout, {"app_result"})
+                while True:
+                    ack = self._wait_for_message(request_id, expected_types={"ack"},
+                                                 deadline=deadline, pending=pending)
+                    metadata = ack.get("payload") or {}
+                    # Legacy self-call result submission also has an ACK; it
+                    # is not acceptance of the originating call.
+                    if metadata.get("delivered") and not metadata.get("queued"):
+                        continue
+                    return dict(metadata, request_id=request_id)
+            # Completion is sufficient even if a result precedes its ACK.
+            result = self._wait_for_message(request_id, expected_types={"app_result"},
+                                            deadline=deadline, pending=pending)
         finally:
-            self._pending.pop(request_id, None)
+            self._remove_pending(request_id)
         payload = result.get("payload") or {}
         if payload.get("error"):
             raise ServerProtocolError(str(payload["error"]))
@@ -741,15 +1109,15 @@ class ServerEventEmitter:
 
 
 # ---------------------------------------------------------------------------
-# ReplicaManager — local worker pools
+# ReplicaManager - local worker pools
 # ---------------------------------------------------------------------------
 
 
 class ReplicaManager:
     """
     Manages local ``IncomingWorkerPool`` instances for scalable registered
-    processes.  Workers are threads or OS processes inside the current
-    client — no separate TCP connections.
+    processes. All backends run threads inside the current client, with
+    no separate TCP connections or OS subprocesses.
 
     The server sends ``process_scale`` commands; this class translates
     them into ``IncomingWorkerPool.scale_up() / scale_down()`` calls.
@@ -767,18 +1135,19 @@ class ReplicaManager:
         self._lock = threading.Lock()
 
     def setup_pool(self, process_name: str, fn: Callable,
-                   worker_kind: WorkerKind = WorkerKind.THREAD,
-                   min_workers: int = 1,
-                   max_workers: int = 10) -> None:
+                    worker_kind: WorkerKind = WorkerKind.THREAD,
+                    min_workers: int = 1,
+                    max_workers: int = 10,
+                    max_queue_size: int = 128) -> Optional[IncomingWorkerPool]:
         """
         Create an ``IncomingWorkerPool`` for the given process name and
         register it so incoming ``call_app`` messages are routed here.
         """
         compound_key = f"{self._client._client_id}:{process_name}"
-        with self._lock:
-            if compound_key in self._pools:
-                return  # already set up
-
+        with self._client._state_lock:
+            self._client._retired_pools = [pool for pool in self._client._retired_pools if pool.active_count]
+            if any(pool._ctx.process_name == compound_key for pool in self._client._retired_pools):
+                raise ServerProtocolError("Previous workers for this process are still running")
         pool = IncomingWorkerPool(
             client=self._client,
             fn=fn,
@@ -787,13 +1156,38 @@ class ReplicaManager:
             worker_kind=worker_kind,
             min_workers=min_workers,
             max_workers=max_workers,
+            max_queue_size=max_queue_size,
         )
+        with self._client._state_lock:
+            if self._client._disconnected or pool._ctx.generation != self._client._generation:
+                pool.stop(timeout=0)
+                raise PoolDisconnectedError("Connection changed while preparing workers")
+            with self._lock:
+                previous = self._pools.get(compound_key)
+                if previous is not None:
+                    previous.pause()
+                self._pools[compound_key] = pool
+        return previous
+
+    def restore_pool(self, process_name: str, previous: Optional[IncomingWorkerPool]) -> None:
+        compound_key = f"{self._client._client_id}:{process_name}"
         with self._lock:
-            self._pools[compound_key] = pool
+            replacement = self._pools.pop(compound_key, None)
+            if previous is not None:
+                self._pools[compound_key] = previous
+        if replacement is not None:
+            self.retire_pool(replacement)
+
+    def retire_pool(self, pool: IncomingWorkerPool, timeout: float = 1.0) -> None:
+        pool.stop(timeout=timeout)
+        with self._client._state_lock:
+            if pool.active_count and pool not in self._client._retired_pools:
+                self._client._retired_pools.append(pool)
 
     def get_pool(self, compound_key: str) -> Optional["IncomingWorkerPool"]:
         """Look up a pool by its compound key (``client_id:process_name``)."""
-        return self._pools.get(compound_key)
+        with self._lock:
+            return self._pools.get(compound_key)
 
     def scale_up(self, process_name: str, count: int = 1) -> None:
         """Add workers to the pool for the given short process name."""
@@ -811,24 +1205,37 @@ class ReplicaManager:
         if pool is not None:
             pool.scale_down(count)
 
-    def destroy_pool(self, process_name: str) -> None:
+    def destroy_pool(self, process_name: str, timeout: float = 1.0) -> None:
         """Stop and remove a pool by its short process name."""
         compound_key = f"{self._client._client_id}:{process_name}"
         with self._lock:
             pool = self._pools.pop(compound_key, None)
         if pool is not None:
-            pool.stop()
+            self.retire_pool(pool, timeout=timeout)
 
-    def destroy_all(self) -> None:
+    def destroy_all(self, timeout: float = 1.0) -> None:
         """Stop every pool (called during parent disconnect)."""
         with self._lock:
             pools = dict(self._pools)
             self._pools.clear()
+        deadline = time.monotonic() + max(0.0, timeout)
         for pool in pools.values():
             try:
-                pool.stop()
+                self.retire_pool(pool, timeout=max(0.0, deadline - time.monotonic()))
             except Exception:
                 pass
+
+    def pause_all(self) -> None:
+        with self._lock:
+            pools = list(self._pools.values())
+        for pool in pools:
+            pool.pause()
+
+    def resume_all(self) -> None:
+        with self._lock:
+            pools = list(self._pools.values())
+        for pool in pools:
+            pool.resume()
 
     def get_all_metrics(self) -> List[dict]:
         """Aggregate metrics from every pool for the server push."""

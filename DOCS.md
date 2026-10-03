@@ -127,6 +127,20 @@ Server mode characteristics:
 - targeted app calls via `call_app(...)`
 - JSON-serializable values only in v1
 
+Daemon callbacks use bounded local thread queues. All worker backends are
+thread-based, including the legacy `PROCESS` name, and are GIL-limited. Coroutine
+callbacks are explicitly unsupported. `AsyncLatZero` preserves the executor
+facade and synchronous connection construction using Python 3.8-compatible APIs.
+
+Direct/self calls retain raw handler return values; explicit third-party calls
+return acceptance metadata and the recipient's payload-only `on_app_result` hook
+includes the server-added origin `request_id`. One fractional-second deadline
+bounds sending and completion. Re-registration replaces prepared workers;
+switching pools clears old process registrations and fences late replies. See
+the server-mode release notes in `README.md` and the bounded worker options in
+`PROCESSES.md`. No automatic replay/reconnection or subprocess worker feature is
+included in this stabilization.
+
 ### Cross-Process Communication
 
 **Process 1 (Producer):**

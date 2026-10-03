@@ -3,6 +3,7 @@ pytest fixtures for latzero tests.
 """
 
 import asyncio
+import queue
 import socket
 import sys
 import threading
@@ -98,15 +99,23 @@ def cleanup_test_pools():
 
 
 def _free_port():
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
+    # The current daemon's WebSocket listener uses TCP port + 1.
+    for _ in range(100):
+        with socket.socket() as tcp, socket.socket() as websocket:
+            tcp.bind(("127.0.0.1", 0))
+            port = tcp.getsockname()[1]
+            if port in {14129, 14130, 14131, 65535}:
+                continue
+            try:
+                websocket.bind(("127.0.0.1", port + 1))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("Could not reserve isolated daemon test ports")
 
 
 @pytest.fixture(scope="session")
-def latzero_server():
+def latzero_server(tmp_path_factory):
     """Run a local latzero-server instance for integration tests."""
     server_root = Path(__file__).resolve().parents[2] / "latzero-server"
     if str(server_root) not in sys.path:
@@ -115,39 +124,46 @@ def latzero_server():
     from latzero_server import LatZeroServer, ServerConfig
 
     port = _free_port()
-    data_dir = Path(__file__).resolve().parents[1] / "_server_test_state"
-    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = tmp_path_factory.mktemp("python-daemon-state")
     config = ServerConfig(host="127.0.0.1", port=port, data_dir=data_dir)
     server = LatZeroServer(config=config)
     loop = asyncio.new_event_loop()
     ready = threading.Event()
-
-    async def runner():
-        await server.start()
-        ready.set()
-        while True:
-            await asyncio.sleep(3600)
+    failures = queue.Queue()
 
     def run():
         asyncio.set_event_loop(loop)
-        task = loop.create_task(runner())
         try:
+            loop.run_until_complete(asyncio.wait_for(server.start(), timeout=5.0))
+            ready.set()
             loop.run_forever()
+        except BaseException as exc:
+            failures.put(exc)
+            ready.set()
         finally:
-            task.cancel()
-            loop.run_until_complete(server.stop())
-            loop.run_until_complete(asyncio.sleep(0))
+            try:
+                loop.run_until_complete(asyncio.wait_for(server.stop(), timeout=5.0))
+            except BaseException as exc:
+                failures.put(exc)
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
             loop.close()
 
     thread = threading.Thread(target=run, daemon=True, name="latzero-server-test")
     thread.start()
-    ready.wait(timeout=5)
-
-    yield {
-        "host": config.host,
-        "port": config.port,
-        "data_dir": data_dir,
-    }
-
-    loop.call_soon_threadsafe(loop.stop)
-    thread.join(timeout=5)
+    try:
+        assert ready.wait(timeout=6), "Isolated daemon startup timed out"
+        if not failures.empty():
+            raise failures.get_nowait()
+        yield {"host": config.host, "port": config.port, "data_dir": data_dir}
+    finally:
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=6)
+        assert not thread.is_alive(), "Isolated daemon shutdown timed out"
+        if not failures.empty():
+            raise failures.get_nowait()

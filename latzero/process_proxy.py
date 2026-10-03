@@ -5,14 +5,14 @@ Exposes register, unregister, call, broadcast, and list under a clean sub-object
 so that process-pool operations are distinct from buffer/event operations.
 """
 
-import asyncio
-import queue as _queue
+import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 if TYPE_CHECKING:
     from .server_client import LatZero
 
-from .worker import WorkerKind
+from .worker import WorkerKind, _validate_callback
+from .utils.exceptions import PoolDisconnectedError, ServerTimeoutError
 
 
 class ProcessProxy:
@@ -64,6 +64,7 @@ class ProcessProxy:
         worker_kind: WorkerKind = WorkerKind.THREAD,
         min_workers: int = 1,
         max_workers: int = 10,
+        max_queue_size: int = 128,
     ):
         """
         Register a callable as a named process.
@@ -82,6 +83,7 @@ class ProcessProxy:
                     f, name or f.__name__,
                     scale=scale, max_replicas=max_replicas, group_id=group_id,
                     worker_kind=worker_kind, min_workers=min_workers, max_workers=max_workers,
+                    max_queue_size=max_queue_size,
                 )
                 return f
             return decorator
@@ -91,6 +93,7 @@ class ProcessProxy:
                 fn, name or fn.__name__,
                 scale=scale, max_replicas=max_replicas, group_id=group_id,
                 worker_kind=worker_kind, min_workers=min_workers, max_workers=max_workers,
+                max_queue_size=max_queue_size,
             )
             return fn
 
@@ -106,6 +109,7 @@ class ProcessProxy:
         worker_kind: WorkerKind = WorkerKind.THREAD,
         min_workers: int = 1,
         max_workers: int = 10,
+        max_queue_size: int = 128,
     ) -> None:
         if not process_name:
             raise ValueError(
@@ -113,15 +117,8 @@ class ProcessProxy:
                 "Pass name= explicitly:  client.process.register(fn, name='my_proc')"
             )
 
-        # Store the raw function (backends handle async coroutines internally)
+        _validate_callback(fn)
         client = self._client
-        client._processes[process_name] = fn
-
-        # Wire into _event_handlers as fallback for non-scalable paths
-        compound_key = f"{client._client_id}:{process_name}"
-        client._event_handlers[compound_key] = [fn]
-
-        # Build payload
         payload: dict = {
             "process_name": process_name,
             "worker_kind": worker_kind.value,
@@ -134,28 +131,69 @@ class ProcessProxy:
         if group_id:
             payload["group_id"] = group_id
 
-        # Register on server
-        reply = client._request("register_process", payload=payload)
-        ack_payload = reply.get("payload") or {}
-
-        # Set up local worker pool via ReplicaManager
-        rm = client._replica_manager
-        if rm is None:
-            from .server_client import ReplicaManager
-            rm = ReplicaManager(client)
-            client._replica_manager = rm
-
-        rm.setup_pool(
-            process_name=process_name,
-            fn=fn,
-            worker_kind=worker_kind,
-            min_workers=min_workers,
-            max_workers=max_workers,
-        )
-
-        # Start metrics push if not already running
-        if client._metrics_push_thread is None:
-            client._start_metrics_push()
+        deadline = client._deadline(5.0)
+        if not client._lifecycle_lock.acquire(timeout=client._remaining(deadline)):
+            raise ServerTimeoutError("Timed out waiting to register a handler")
+        try:
+            client._check_connected()
+            with client._state_lock:
+                generation = client._generation
+                rm = client._replica_manager
+                if rm is None:
+                    from .server_client import ReplicaManager
+                    rm = ReplicaManager(client)
+                    client._replica_manager = rm
+                compound_key = f"{client._client_id}:{process_name}"
+                old_fn = client._processes.get(process_name)
+                old_handlers = client._event_handlers.get(compound_key)
+            # The replacement is ready to admit calls before it is advertised.
+            try:
+                previous = rm.setup_pool(process_name, fn, worker_kind, min_workers,
+                                         max_workers, max_queue_size)
+            except BaseException:
+                with client._state_lock:
+                    if old_fn is None and not rm.get_all_metrics() and client._replica_manager is rm:
+                        client._replica_manager = None
+                raise
+            try:
+                with client._state_lock:
+                    if client._disconnected or client._generation != generation:
+                        raise PoolDisconnectedError("Connection changed while preparing a handler")
+                    client._processes[process_name] = fn
+                    client._event_handlers[compound_key] = [fn]
+                client._start_metrics_push()
+                client._request("register_process", payload=payload, deadline=deadline)
+            except BaseException as exc:
+                if isinstance(exc, ServerTimeoutError):
+                    # Advertising may have succeeded; closing removes uncertain registrations.
+                    client._close_connection("Handler registration timed out", deadline=deadline)
+                with client._state_lock:
+                    same_generation = not client._disconnected and client._generation == generation
+                    if same_generation:
+                        if old_fn is None:
+                            client._processes.pop(process_name, None)
+                        else:
+                            client._processes[process_name] = old_fn
+                        if old_handlers is None:
+                            client._event_handlers.pop(compound_key, None)
+                        else:
+                            client._event_handlers[compound_key] = old_handlers
+                if same_generation:
+                    rm.restore_pool(process_name, previous)
+                    if previous is not None:
+                        previous.resume()
+                    with client._state_lock:
+                        if previous is None and not rm.get_all_metrics() and client._replica_manager is rm:
+                            client._replica_manager = None
+                else:
+                    rm.destroy_pool(process_name, timeout=max(0.0, deadline - time.monotonic()))
+                    if previous is not None:
+                        rm.retire_pool(previous, timeout=max(0.0, deadline - time.monotonic()))
+                raise
+            if previous is not None:
+                rm.retire_pool(previous, timeout=min(0.5, max(0.0, deadline - time.monotonic())))
+        finally:
+            client._lifecycle_lock.release()
 
     # ------------------------------------------------------------------
     # unregister
@@ -164,13 +202,31 @@ class ProcessProxy:
     def unregister(self, name: str) -> None:
         """Unregister a process by its short (unqualified) name."""
         client = self._client
-        client._processes.pop(name, None)
-        compound_key = f"{client._client_id}:{name}"
-        client._event_handlers.pop(compound_key, None)
-        client._request("unregister_process", payload={"process_name": name})
-        # Destroy local worker pool
-        if client._replica_manager is not None:
-            client._replica_manager.destroy_pool(name)
+        deadline = client._deadline(5.0)
+        if not client._lifecycle_lock.acquire(timeout=client._remaining(deadline)):
+            raise ServerTimeoutError("Timed out waiting to unregister a handler")
+        try:
+            client._check_connected()
+            rm = client._replica_manager
+            compound_key = f"{client._client_id}:{name}"
+            pool = rm.get_pool(compound_key) if rm is not None else None
+            if pool is not None:
+                pool.pause()
+            try:
+                client._request("unregister_process", payload={"process_name": name}, deadline=deadline)
+            except BaseException as exc:
+                if isinstance(exc, ServerTimeoutError):
+                    client._close_connection("Handler unregistration timed out", deadline=deadline)
+                elif pool is not None:
+                    pool.resume()
+                raise
+            with client._state_lock:
+                client._processes.pop(name, None)
+                client._event_handlers.pop(compound_key, None)
+            if rm is not None:
+                rm.destroy_pool(name, timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            client._lifecycle_lock.release()
 
     # ------------------------------------------------------------------
     # call
@@ -191,56 +247,16 @@ class ProcessProxy:
           via round-robin and routes to it.
 
         * ``response_to`` omitted  → blocks and returns the result.
-        * ``response_to`` set      → returns ``None`` immediately; result is
-          delivered to the specified client as an ``app_result`` push.
+        * Explicit third-party ``response_to`` returns acceptance metadata;
+          that recipient receives the correlated ``app_result`` push.
+        * ``response_to`` equal to this client still returns the terminal value.
         """
-        from .utils.exceptions import ServerProtocolError
-
-        client = self._client
-        _ensure_jsonable(data)
-
-        client._check_connected()
-
-        if response_to is not None:
-            client._request(
-                "call_process",
-                payload={
-                    "process_id": process_id,
-                    "data": data,
-                    "response_to": response_to,
-                    "timeout": _timeout,
-                },
-                timeout=_timeout,
-            )
-            return None
-
-        request_id = client._next_request_id()
-        pending: "_queue.Queue[dict]" = _queue.Queue()
-        client._pending[request_id] = pending
-        client._send_message(
-            {
-                "type": "call_process",
-                "request_id": request_id,
-                "client_id": client._client_id,
-                "pool": client._pool_name,
-                "payload": {
-                    "process_id": process_id,
-                    "data": data,
-                    "response_to": None,
-                    "timeout": _timeout,
-                },
-            }
-        )
-        try:
-            client._wait_for_message(request_id, _timeout, {"ack"})
-            result = client._wait_for_message(request_id, _timeout, {"app_result"})
-        finally:
-            client._pending.pop(request_id, None)
-
-        payload = result.get("payload") or {}
-        if payload.get("error"):
-            raise ServerProtocolError(str(payload["error"]))
-        return payload.get("value")
+        return self._client._call_remote("call_process", {
+            "process_id": process_id,
+            "data": data,
+            "response_to": response_to,
+            "timeout": _timeout,
+        }, _timeout, response_to)
 
     # ------------------------------------------------------------------
     # broadcast
@@ -289,6 +305,6 @@ class ProcessProxy:
 def _ensure_jsonable(value: Any) -> None:
     import json
     try:
-        json.dumps(value)
-    except TypeError as exc:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
         raise TypeError("Process data must be JSON-serializable") from exc

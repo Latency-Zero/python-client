@@ -2,7 +2,8 @@
 Integration tests for the server-backed LatZero client.
 """
 
-import time
+import threading
+from contextlib import ExitStack
 
 import pytest
 
@@ -75,6 +76,7 @@ class TestLatZeroServerMode:
         from latzero import LatZero
 
         received = []
+        updated = threading.Event()
         subscriber = LatZero(
             "latzero://subscriber",
             pool=unique_pool_name,
@@ -88,12 +90,14 @@ class TestLatZeroServerMode:
             port=latzero_server["port"],
         )
         try:
-            subscriber.on("on_buffer_update", lambda payload: received.append(payload))
+            def receive_update(payload):
+                received.append(payload)
+                updated.set()
+
+            subscriber.on("on_buffer_update", receive_update)
             subscriber.subscribe_buffer("shared")
             writer.set("shared", {"hello": "world"})
-            deadline = time.time() + 2
-            while not received and time.time() < deadline:
-                time.sleep(0.05)
+            assert updated.wait(2)
             assert received
             assert received[0]["key"] == "shared"
         finally:
@@ -148,23 +152,97 @@ class TestLatZeroServerMode:
             port=latzero_server["port"],
         )
         received = []
+        completed = threading.Event()
         try:
             @app2.on_event("relay:data")
             def relay(value: int):
                 return {"tripled": value * 3}
 
-            app3.on("on_app_result", lambda payload: received.append(payload))
-            request_id = app1.call_app("app-two", "relay:data", response_to="app-three", value=3)
+            def receive_result(payload):
+                received.append(payload)
+                completed.set()
 
-            deadline = time.time() + 2
-            while not received and time.time() < deadline:
-                time.sleep(0.05)
+            app3.on("on_app_result", receive_result)
+            accepted = app1.call_app("app-two", "relay:data", response_to="app-three", value=3)
 
-            assert request_id
+            assert completed.wait(2)
+            assert accepted["queued"]
             assert received
             assert received[0]["value"] == {"tripled": 9}
             assert received[0]["response_to"] == "app-three"
+            assert received[0]["request_id"] == accepted["request_id"]
         finally:
             app3.disconnect()
             app2.disconnect()
             app1.disconnect()
+
+
+@pytest.mark.parametrize("worker_kind", ["thread", "process", "adaptive"])
+def test_registered_worker_replace_unserialize_and_unregister(latzero_server, unique_pool_name, worker_kind):
+    from latzero import LatZero, ServerProtocolError, WorkerKind
+
+    with ExitStack() as stack:
+        worker = stack.enter_context(LatZero("latzero://registered-worker", unique_pool_name,
+                                            host=latzero_server["host"], port=latzero_server["port"]))
+        caller = stack.enter_context(LatZero("latzero://registered-caller", unique_pool_name,
+                                            host=latzero_server["host"], port=latzero_server["port"]))
+        kind = WorkerKind(worker_kind)
+        worker.process.register(lambda x: x + 1, name="job", worker_kind=kind,
+                                min_workers=1, max_workers=2, max_queue_size=2)
+        assert caller.process.call("registered-worker:job", _timeout=1, x=4) == 5
+        assert worker.process.call("registered-worker:job", response_to="registered-worker",
+                                   _timeout=1, x=5) == 6
+
+        old_pool = worker._replica_manager.get_pool("registered-worker:job")
+        raw = {"value": 9, "error": {"application_data": True}}
+        worker.process.register(lambda x: raw, name="job", worker_kind=kind)
+        assert old_pool.active_count == 0
+        assert caller.process.call("job", _timeout=1, x=0) == raw
+
+        worker.process.register(lambda: object(), name="invalid", worker_kind=kind)
+        with pytest.raises(ServerProtocolError, match="TypeError"):
+            caller.process.call("registered-worker:invalid", _timeout=1)
+        assert caller.process.call("job", _timeout=1, x=0) == raw
+
+        worker.process.unregister("job")
+        assert "registered-worker:job" not in caller.process.list()
+        assert worker._replica_manager.get_pool("registered-worker:job") is None
+
+
+def test_registered_worker_third_party_hook_is_correlated(latzero_server, unique_pool_name):
+    from latzero import LatZero
+
+    received = []
+    completed = threading.Event()
+    with ExitStack() as stack:
+        clients = [stack.enter_context(LatZero(f"latzero://{name}", unique_pool_name,
+                                              host=latzero_server["host"], port=latzero_server["port"]))
+                   for name in ("origin", "worker", "recipient")]
+        origin, worker, recipient = clients
+        worker.process.register(lambda x: x * 3, name="job")
+
+        def on_result(payload):
+            received.append(payload)
+            completed.set()
+
+        recipient.on("on_app_result", on_result)
+        accepted = origin.process.call("worker:job", response_to="recipient", _timeout=1, x=4)
+        assert accepted["queued"]
+        assert completed.wait(1)
+        assert received[0]["request_id"] == accepted["request_id"]
+        assert received[0]["value"] == 12
+
+
+def test_nested_process_request_and_event_callback_keep_receive_thread_free(latzero_server, unique_pool_name):
+    from latzero import LatZero
+
+    with ExitStack() as stack:
+        worker = stack.enter_context(LatZero("latzero://worker", unique_pool_name,
+                                            host=latzero_server["host"], port=latzero_server["port"]))
+        caller = stack.enter_context(LatZero("latzero://caller", unique_pool_name,
+                                            host=latzero_server["host"], port=latzero_server["port"]))
+        worker.set("shared", 7)
+        worker.process.register(lambda: worker.get("shared"), name="nested")
+        assert caller.process.call("worker:nested", _timeout=1) == 7
+        worker.on_event("nested")(lambda: worker.clients())
+        assert set(caller.call_app("worker", "nested", timeout=1)) == {"worker", "caller"}
