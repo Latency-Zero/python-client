@@ -2,6 +2,7 @@
 Server-backed LatZero client for the local TCP server mode.
 """
 
+import ipaddress
 import json
 import logging
 import math
@@ -34,6 +35,14 @@ from .utils.exceptions import (
 
 
 _logger = logging.getLogger(__name__)
+
+
+class _PoolRedirect(Exception):
+    """Internal join/switch outcome, never an RPC retry instruction."""
+
+    def __init__(self, metadata: dict) -> None:
+        super().__init__("Pool owner redirect")
+        self.metadata = metadata
 
 
 def _ensure_jsonable(value: Any) -> None:
@@ -120,6 +129,10 @@ class LatZero:
         "_auth_token",
         "_host",
         "_port",
+        "_transport_endpoint",
+        "_transport_generation",
+        "_transport_stop",
+        "_max_redirect_hops",
         "_sock",
         "_reader",
         "_send_lock",
@@ -134,6 +147,7 @@ class LatZero:
         "_max_pending",
         "_max_frame_bytes",
         "_pending",
+        "_pending_kinds",
         "_receiver_thread",
         "_running",
         "_disconnected",
@@ -160,6 +174,7 @@ class LatZero:
         callback_queue_size: int = 128,
         max_pending_requests: int = 256,
         max_frame_bytes: int = 1024 * 1024,
+        max_redirect_hops: int = 4,
     ):
         parsed = urlparse(dsn)
         if parsed.scheme != "latzero" or not parsed.netloc:
@@ -170,12 +185,19 @@ class LatZero:
                             ("max_frame_bytes", max_frame_bytes)):
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        if (not isinstance(max_redirect_hops, int) or isinstance(max_redirect_hops, bool)
+                or not 0 <= max_redirect_hops <= 4):
+            raise ValueError("max_redirect_hops must be an integer between 0 and 4")
 
         self._client_id = parsed.netloc
         self._pool_name = pool
         self._auth_token = auth_token
         self._host = host
         self._port = port
+        self._transport_endpoint = (host, port)
+        self._transport_generation = 0
+        self._transport_stop = threading.Event()
+        self._max_redirect_hops = max_redirect_hops
         self._sock = None
         self._reader = None
         self._send_lock = threading.RLock()
@@ -189,6 +211,7 @@ class LatZero:
         self._max_pending = max_pending_requests
         self._max_frame_bytes = max_frame_bytes
         self._pending: Dict[str, "queue.Queue[dict]"] = {}
+        self._pending_kinds: Dict[str, Tuple[str, int, str]] = {}
         self._receiver_thread = None
         self._running = False
         self._disconnected = False
@@ -211,25 +234,130 @@ class LatZero:
 
     def _connect(self, timeout: float = 5.0) -> None:
         deadline = self._deadline(timeout)
-        try:
-            self._sock = socket.create_connection((self._host, self._port),
-                                                  timeout=self._remaining(deadline))
-            self._sock.setblocking(False)
-        except OSError as exc:
-            raise ServerConnectionError(
-                f"Could not connect to latzero server at {self._host}:{self._port}"
-            ) from exc
+        with self._lifecycle_lock:
+            self._establish_pool(self._pool_name, self._auth_token,
+                                 (self._host, self._port), deadline)
 
-        self._running = True
+    def _open_transport(self, endpoint: Tuple[str, int], deadline: float) -> None:
+        self._remaining(deadline)
+        with self._state_lock:
+            if self._disconnected:
+                raise PoolDisconnectedError("Client is disconnected")
+            if self._sock is not None:
+                raise ServerConnectionError("A client transport is already open")
+            previous = self._receiver_thread
+        if previous is not None and previous is not threading.current_thread():
+            previous.join(timeout=self._remaining(deadline))
+        sock = None
+        try:
+            sock = socket.create_connection(endpoint, timeout=self._remaining(deadline))
+            sock.setblocking(False)
+            self._remaining(deadline)
+            with self._send_lock:
+                with self._state_lock:
+                    if self._disconnected:
+                        raise PoolDisconnectedError("Client is disconnected")
+                    self._sock = sock
+                    self._transport_endpoint = endpoint
+                    self._transport_generation += 1
+                    transport_generation = self._transport_generation
+                    self._transport_stop = threading.Event()
+                    stop = self._transport_stop
+                    self._running = True
+                    self._closing = True
+        except OSError as exc:
+            if sock is not None:
+                sock.close()
+            raise ServerConnectionError(
+                f"Could not connect to latzero server at {endpoint[0]}:{endpoint[1]}"
+            ) from exc
+        except BaseException:
+            if sock is not None:
+                sock.close()
+            raise
+
         self._receiver_thread = threading.Thread(
             target=self._receiver_loop,
+            args=(sock, transport_generation, stop),
             daemon=True,
             name=f"latzero-server-client-{self._client_id}",
         )
         self._receiver_thread.start()
 
-        self._request("hello", payload={"client_id": self._client_id}, deadline=deadline)
-        self._join_pool(self._pool_name, self._auth_token, deadline=deadline)
+    def _establish_pool(self, pool: str, auth_token: Optional[str], endpoint: Tuple[str, int],
+                        deadline: float, redirect: Optional[_PoolRedirect] = None) -> None:
+        visited = {self._endpoint_key(endpoint, pool)}
+        hops = 0
+        while True:
+            if redirect is not None:
+                target = (redirect.metadata["host"], redirect.metadata["port"])
+                key = self._endpoint_key(target, pool)
+                if hops >= self._max_redirect_hops:
+                    raise ServerProtocolError("Pool redirect hop limit exceeded")
+                if key in visited:
+                    raise ServerProtocolError("Pool redirect cycle detected")
+                visited.add(key)
+                hops += 1
+                endpoint = target
+            self._open_transport(endpoint, deadline)
+            capabilities = ["pool_redirect_v1"] if self._max_redirect_hops else []
+            self._request("hello", payload={"client_id": self._client_id,
+                                             "capabilities": capabilities},
+                          deadline=deadline, allow_closing=True)
+            try:
+                self._join_pool(pool, auth_token, deadline=deadline, allow_closing=True)
+            except _PoolRedirect as exc:
+                redirect = exc
+            else:
+                return
+
+    @staticmethod
+    def _endpoint_key(endpoint: Tuple[str, int], pool: str) -> tuple:
+        host, port = endpoint
+        try:
+            host = str(ipaddress.ip_address(host))
+        except ValueError:
+            pass
+        return host, port, pool
+
+    def _validate_redirect(self, message: dict, pool: str) -> dict:
+        def loopback(host, allow_localhost=False):
+            if not isinstance(host, str) or "%" in host:
+                return False
+            if allow_localhost and host.lower() == "localhost":
+                return True
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                return False
+            # Python 3.8 versions accepted ambiguous leading-zero IPv4 forms.
+            return address.is_loopback and (address.version != 4 or str(address) == host)
+
+        def port(value):
+            return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+
+        metadata = message.get("payload")
+        fields = {"protocol", "host", "port", "ws_port", "pool", "pod_index", "pod_count",
+                  "router_host", "router_port", "router_ws_port", "cluster_id"}
+        if (not self._max_redirect_hops or not loopback(self._host, allow_localhost=True)
+                or message.get("client_id") != self._client_id
+                or not isinstance(pool, str) or not pool or message.get("pool") != pool
+                or not isinstance(metadata, dict) or not fields.issubset(metadata)
+                or metadata.get("protocol") != "pool_redirect_v1"
+                or metadata.get("pool") != pool
+                or not loopback(metadata.get("host")) or not port(metadata.get("port"))
+                or not loopback(metadata.get("router_host")) or not port(metadata.get("router_port"))
+                or any(metadata.get(name) is not None and not port(metadata[name])
+                       for name in ("ws_port", "router_ws_port"))
+                or not isinstance(metadata.get("pod_count"), int)
+                or isinstance(metadata.get("pod_count"), bool) or metadata["pod_count"] < 1
+                or not isinstance(metadata.get("pod_index"), int)
+                or isinstance(metadata.get("pod_index"), bool)
+                or not 0 <= metadata["pod_index"] < metadata["pod_count"]
+                or not isinstance(metadata.get("cluster_id"), str) or not metadata["cluster_id"]):
+            raise ServerProtocolError("Invalid or unsafe pool redirect")
+        # Routing metadata is not copied into HELLO/JOIN or authentication errors.
+        return {name: metadata[name] for name in fields}
 
     def _start_metrics_push(self) -> None:
         """Start a background thread that periodically sends worker metrics
@@ -274,7 +402,7 @@ class LatZero:
                 pass
 
     def _join_pool(self, pool: str, auth_token: Optional[str], timeout: float = 5.0,
-                   deadline: Optional[float] = None) -> None:
+                    deadline: Optional[float] = None, allow_closing: bool = False) -> None:
         self._request(
             "join_pool",
             pool=pool,
@@ -285,6 +413,7 @@ class LatZero:
             },
             timeout=timeout,
             deadline=deadline,
+            allow_closing=allow_closing,
         )
         self._pool_name = pool
         self._auth_token = auth_token
@@ -310,6 +439,11 @@ class LatZero:
     @property
     def client_id(self) -> str:
         return self._client_id
+
+    @property
+    def max_redirect_hops(self) -> int:
+        """Constructor-only local pod redirect limit; zero disables redirects."""
+        return self._max_redirect_hops
 
     def _check_connected(self) -> None:
         with self._state_lock:
