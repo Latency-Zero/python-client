@@ -88,13 +88,31 @@ and optional persistent buffers. Server mode values must be JSON-serializable.
 - Handler and hook callbacks execute on bounded local thread queues, not on the TCP receive thread. Callback exceptions are isolated; synchronous nested requests can continue receiving ACKs and results.
 - All worker kinds, including the legacy `WorkerKind.PROCESS` and `ADAPTIVE` names, execute in threads in this release. They share memory and the GIL; there is no subprocess isolation or CPU-parallel process pool.
 - `LatZero(..., callback_workers=4, callback_queue_size=128, max_pending_requests=256, max_frame_bytes=1048576)` exposes protective limits. `process.register(..., max_queue_size=128)` bounds each process backlog. Worker overload produces an application error; a notification queue overflow closes the connection rather than silently dropping frames.
-- Request timeouts are fractional seconds and cover send-lock admission, socket sending, ACK, and terminal completion with one monotonic deadline. A partially sent frame fails the connection. Timeout after acceptance does not prove that the handler had no effects; requests are not replayed or automatically reconnected.
+- Request timeouts are fractional seconds and cover send-lock admission, socket sending, ACK, and terminal completion with one monotonic deadline. A partially sent frame fails the connection. Timeout after acceptance does not prove that the handler had no effects; requests are not replayed and failures do not trigger automatic reconnection. The local pod handshake redirect described below is the only automatic transport change.
 - Direct/self `call_app` and `process.call` return the handler value and raise `ServerProtocolError` for application errors, as before. A handler returning a dictionary with `value` and `error` still returns that dictionary unchanged. An unserializable handler result is a JSON-safe application error.
 - Explicit third-party calls now return acceptance metadata, including `request_id`, rather than the former request-ID string (`call_app`) or `None` (`process.call`). `on_app_result` remains payload-only; the server adds the origin `request_id` for correlation. A `response_to` equal to the calling client still waits for the terminal result.
 - Re-registration replaces the function and quiesces its old workers. A successful pool switch unregisters and clears old-pool processes; register them explicitly in the new pool. Running Python functions cannot be forcibly killed, but late replies are fenced to their original registration and connection/pool generation. Further same-name replacement is rejected while older retired workers still execute.
 - `AsyncLatZero` remains an executor facade with synchronous construction. It uses Python 3.8-compatible executor APIs. Coroutine callbacks and returned awaitables are explicitly unsupported; native async handler execution is not introduced here.
 
 The standalone shared-memory measurements below are not daemon performance evidence.
+
+### Pool Pod Redirects
+
+When the daemon is explicitly started with `latzero-server --pods N`, each pool
+belongs to one local pod. Connect to the public router endpoint as usual:
+
+```python
+client = LatZero("latzero://client-1", pool="alpha", host="127.0.0.1", port=14130,
+                 max_redirect_hops=4)
+client.switch_pool("beta", auth_token="beta-secret", timeout=5.0)
+```
+
+- Redirects are enabled by default. The constructor-only `max_redirect_hops` option accepts integers from 0 to 4; 0 disables capability advertisement and following. `AsyncLatZero` accepts the same option and exposes the same read-only property.
+- HELLO advertises `pool_redirect_v1` and still receives a normal ACK. Only a correlated JOIN or SWITCH redirect can select a new socket. The SDK closes the old transport, then sends HELLO and JOIN to the owner with the same client ID and the requested auth token. Routing metadata is not copied into authentication payloads.
+- The configured entry host must be numeric loopback or `localhost`, and owner/router metadata must use numeric loopback addresses and valid ports. A remote-configured client cannot be redirected into localhost. Cycles, malformed redirects, and excess hops fail finitely without replay.
+- One original connection or switch timeout covers socket establishment, HELLO, JOIN, and every hop. Auth denial, timeout, EOF, or other errors are terminal, not reasons to retry or reconnect. Buffer writes and RPC effects are never replayed.
+- Entry host/port remain unchanged; the active owner endpoint is tracked separately. Switching within one owner uses the existing SWITCH protocol. Rejoining the same pool on the same owner preserves workers and pending routes; changing pools clears old process registrations and fences old callbacks/replies, including work blocked behind a writer. Register processes explicitly in the new pool.
+- This is local pool affinity, not transparent recovery, live pool migration, or cross-pod RPC. The ordinary non-pod daemon continues using its existing protocol path. The payload-only `on_app_result` hook and direct/self RPC return values are unchanged.
 
 ## Quick Start
 

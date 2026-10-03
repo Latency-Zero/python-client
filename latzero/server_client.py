@@ -257,19 +257,23 @@ class LatZero:
         try:
             sock = socket.create_connection(endpoint, timeout=self._remaining(deadline))
             sock.setblocking(False)
-            self._remaining(deadline)
-            with self._send_lock:
+            if not self._send_lock.acquire(timeout=self._remaining(deadline)):
+                raise ServerTimeoutError("Timed out installing the client transport")
+            try:
                 with self._state_lock:
                     if self._disconnected:
                         raise PoolDisconnectedError("Client is disconnected")
                     self._sock = sock
-                    self._transport_endpoint = endpoint
+                    peer = sock.getpeername()
+                    self._transport_endpoint = (peer[0], peer[1])
                     self._transport_generation += 1
                     transport_generation = self._transport_generation
                     self._transport_stop = threading.Event()
                     stop = self._transport_stop
                     self._running = True
                     self._closing = True
+            finally:
+                self._send_lock.release()
         except OSError as exc:
             if sock is not None:
                 sock.close()
@@ -307,9 +311,10 @@ class LatZero:
                 hops += 1
                 endpoint = target
             self._open_transport(endpoint, deadline)
+            visited.add(self._endpoint_key(self._transport_endpoint, pool))
             capabilities = ["pool_redirect_v1"] if self._max_redirect_hops else []
-            self._request("hello", payload={"client_id": self._client_id,
-                                             "capabilities": capabilities},
+            self._request("hello", pool=pool,
+                          payload={"client_id": self._client_id, "capabilities": capabilities},
                           deadline=deadline, allow_closing=True)
             try:
                 self._join_pool(pool, auth_token, deadline=deadline, allow_closing=True)
@@ -690,17 +695,11 @@ class LatZero:
                         pending_queue = self._pending.get(request_id) if request_id else None
                         pending_kind = self._pending_kinds.get(request_id)
                         if message["type"] == "redirect":
-                            try:
-                                if (pending_queue is None or pending_kind is None
-                                        or pending_kind[0] not in {"join_pool", "switch_pool"}
-                                        or pending_kind[1] != transport_generation):
-                                    raise ServerProtocolError("Unexpected pool redirect")
-                                redirect = _PoolRedirect(self._validate_redirect(message, pending_kind[2]))
-                            except ServerProtocolError as exc:
-                                if pending_queue is not None:
-                                    pending_queue.put_nowait({"type": "error", "payload": {
-                                        "code": "invalid_redirect", "message": str(exc)}})
-                                raise
+                            if (pending_queue is None or pending_kind is None
+                                    or pending_kind[0] not in {"join_pool", "switch_pool"}
+                                    or pending_kind[1] != transport_generation):
+                                raise ServerProtocolError("Unexpected pool redirect")
+                            redirect = _PoolRedirect(self._validate_redirect(message, pending_kind[2]))
                         if (message["type"] == "ack" and pending_kind is not None
                                 and pending_kind[0] in {"join_pool", "switch_pool"}
                                 and pending_kind[1] == transport_generation
@@ -725,7 +724,10 @@ class LatZero:
                                                                   transport_generation=transport_generation)
                         pending_queue.put_nowait(redirect)
                         return
-                    if pending_queue is not None and message["type"] in {"ack", "error", "app_result"}:
+                    if (pending_queue is not None and
+                            (message["type"] in {"ack", "error"}
+                             or (message["type"] == "app_result" and pending_kind is not None
+                                 and pending_kind[0] in {"", "call_app", "call_process"}))):
                         pending_queue.put_nowait(message)
                     elif message["type"] not in {"ack", "error"}:
                         self._dispatch_message(message, generation, current_pool)
@@ -793,9 +795,12 @@ class LatZero:
         if message.get("type") == "call_app" and manager is not None:
             payload = message.get("payload") or {}
             pool = manager.get_pool(payload.get("event", ""))
-            if pool is not None and pool.submit(message.get("request_id"), message.get("client_id", ""),
-                                                payload.get("data", {})):
-                return
+            with self._state_lock:
+                if generation != self._generation or self._closing or self._disconnected:
+                    return
+                if pool is not None and pool.submit(message.get("request_id"), message.get("client_id", ""),
+                                                    payload.get("data", {})):
+                    return
             if pool is not None:
                 error = {"type": "WorkerOverloadedError", "message": "Handler queue is full"}
                 if self._callbacks.submit(self._send_application_result, message, None, error,
@@ -815,7 +820,7 @@ class LatZero:
         payload = message.get("payload") or {}
 
         if msg_type == "presence_update":
-            self._emit("on_presence", payload)
+            self._emit("on_presence", payload, generation=generation)
             return
 
         if msg_type == "buffer_update":
@@ -823,14 +828,15 @@ class LatZero:
             entry = payload.get("entry") or {}
             key = payload.get("key")
             if operation == "delete":
-                self._emit("on_delete", key)
+                self._emit("on_delete", key, generation=generation)
             else:
-                self._emit("on_update", key, entry.get("value"))
-            self._emit("on_buffer_update", payload)
+                self._emit("on_update", key, entry.get("value"), generation=generation)
+            self._emit("on_buffer_update", payload, generation=generation)
             return
 
         if msg_type == "emit_event":
-            self._invoke_event_handlers(payload.get("event", ""), payload.get("data", {}))
+            self._invoke_event_handlers(payload.get("event", ""), payload.get("data", {}),
+                                        generation=generation)
             return
 
         if msg_type == "call_app":
@@ -838,7 +844,7 @@ class LatZero:
             return
 
         if msg_type == "app_result":
-            self._emit("on_app_result", payload)
+            self._emit("on_app_result", payload, generation=generation)
             return
 
         if msg_type == "process_scale":
@@ -860,7 +866,8 @@ class LatZero:
         data = payload.get("data", {})
         try:
             result = _json_result_value(self, message.get("request_id"), pool_name,
-                                         self._invoke_event_handlers(event, data, expect_result=True))
+                                         self._invoke_event_handlers(event, data, expect_result=True,
+                                                                     generation=generation))
         except BaseException as exc:
             self._send_application_result(message, None, _application_error(exc), generation, pool_name)
         else:
@@ -875,11 +882,15 @@ class LatZero:
         return self._send_message(message, generation=context.generation,
                                   deadline=deadline, worker_context=context)
 
-    def _invoke_event_handlers(self, event: str, data: dict, expect_result: bool = False):
+    def _invoke_event_handlers(self, event: str, data: dict, expect_result: bool = False, *,
+                                generation: Optional[int] = None):
         with self._state_lock:
             handlers = list(self._event_handlers.get(event, []))
         result = None
         for handler in handlers:
+            with self._state_lock:
+                if generation is not None and (generation != self._generation or self._closing):
+                    break
             try:
                 result = _call_sync(handler, **data)
             except BaseException:
@@ -904,10 +915,13 @@ class LatZero:
             else:
                 self._hooks[event] = [handler for handler in self._hooks[event] if handler != callback]
 
-    def _emit(self, event: str, *args, **kwargs) -> None:
+    def _emit(self, event: str, *args, generation: Optional[int] = None, **kwargs) -> None:
         with self._state_lock:
             callbacks = list(self._hooks.get(event, []))
         for callback in callbacks:
+            with self._state_lock:
+                if generation is not None and (generation != self._generation or self._closing):
+                    break
             try:
                 _call_sync(callback, *args, **kwargs)
             except BaseException:

@@ -138,8 +138,24 @@ includes the server-added origin `request_id`. One fractional-second deadline
 bounds sending and completion. Re-registration replaces prepared workers;
 switching pools clears old process registrations and fences late replies. See
 the server-mode release notes in `README.md` and the bounded worker options in
-`PROCESSES.md`. No automatic replay/reconnection or subprocess worker feature is
-included in this stabilization.
+`PROCESSES.md`. No failure-triggered automatic replay/reconnection or subprocess
+worker feature is included in this stabilization.
+
+For an explicitly configured `latzero-server --pods N`, `LatZero` and
+`AsyncLatZero` default to `max_redirect_hops=4` (constructor-only, read-only,
+integer range 0..4; 0 disables redirects). HELLO advertises `pool_redirect_v1`
+and remains ACK-only. Only a correlated JOIN/SWITCH redirect is followed, by
+closing the old socket and sending HELLO + JOIN to the numeric-loopback owner
+with the same client ID and requested auth token. The configured entry host must
+already be numeric loopback or `localhost`; remote origins cannot redirect into
+local services. Entry host/port stay fixed while the owner endpoint is separate.
+All connection/handshake hops share the original timeout, and malformed metadata,
+cycles, excess hops, auth errors, timeouts, and EOF terminate without RPC or
+buffer replay. Same-owner switching uses the existing wire path, same-pool rejoin
+retains workers/routes, and an owner-changing switch fences old callbacks and
+clears process registrations before joining the new pool. This adds local pool
+affinity only, not automatic crash recovery, migration, or cross-pod RPC; a
+normal non-pod daemon ignores the capability and otherwise behaves as before.
 
 ### Cross-Process Communication
 

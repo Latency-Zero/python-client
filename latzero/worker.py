@@ -240,7 +240,7 @@ class ThreadWorkerBackend(WorkerBackend):
 
     def submit(self, request_id: str, caller_client_id: str, data: dict) -> bool:
         with self._condition:
-            if (self._ctx is None or self._stopped or len(self._work_queue) >= self._capacity
+            if (self._ctx is None or not self._ctx.active or self._stopped or len(self._work_queue) >= self._capacity
                     or len(self._tasks) >= self._capacity + self._max):
                 return False
             task = {"request_id": request_id, "caller_client_id": caller_client_id, "data": data}
