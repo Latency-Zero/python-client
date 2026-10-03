@@ -85,17 +85,10 @@ def assert_closed(client):
 
 
 @pytest.mark.parametrize("entry_host", ["127.0.0.1", "localhost"])
-def test_router_join_changes_only_transport_and_preserves_client_auth(entry_host, monkeypatch):
+def test_router_join_changes_only_transport_and_preserves_client_auth(entry_host):
     ports = {}
     joined = []
     router_closed = threading.Event()
-    if entry_host == "localhost":
-        getaddrinfo = socket.getaddrinfo
-
-        def resolve(host, *args, **kwargs):
-            return getaddrinfo("127.0.0.1" if host == "localhost" else host, *args, **kwargs)
-
-        monkeypatch.setattr(socket, "getaddrinfo", resolve)
 
     def router(peer):
         hello(peer)
@@ -706,7 +699,7 @@ def test_localhost_cycle_uses_actual_numeric_transport_endpoint(monkeypatch):
     with raw_server(serve) as port:
         with pytest.raises(ServerProtocolError, match="cycle"):
             LatZero("latzero://localhost-cycle", "pool", host="localhost", port=port)
-        assert connections == [("localhost", port)]
+        assert connections == [("127.0.0.1", port)]
         assert_closed(clients[0])
 
 
@@ -1029,3 +1022,100 @@ def test_redirect_reconnect_receiver_start_failure_closes_new_socket(monkeypatch
         for thread in client._callbacks._threads:
             thread.join(timeout=1)
             assert not thread.is_alive()
+
+
+def test_localhost_entry_is_resolved_as_numeric_loopback(monkeypatch):
+    original = socket.create_connection
+    attempts = []
+
+    def connect(address, *args, **kwargs):
+        attempts.append(address)
+        if address[0] == "127.0.0.1":
+            raise OSError("IPv4 listener absent")
+        assert address[0] == "::1"
+        return original(("127.0.0.1", address[1]), *args, **kwargs)
+
+    monkeypatch.setattr(server_client.socket, "create_connection", connect)
+
+    def serve(peer):
+        peer.handshake()
+        finish(peer)
+
+    with raw_server(serve) as port:
+        client = LatZero("latzero://localhost", "pool", host="localhost", port=port)
+        try:
+            assert attempts == [("127.0.0.1", port), ("::1", port)]
+            assert client._host == "localhost"
+        finally:
+            client.disconnect()
+
+
+def test_worker_metrics_from_old_generation_cannot_reach_new_owner(monkeypatch):
+    ports = {}
+    started = threading.Event()
+    release = threading.Event()
+    resumed = threading.Event()
+    original = LatZero._request
+
+    def request(self, msg_type, *args, **kwargs):
+        if msg_type == "worker_metrics":
+            started.set()
+            assert release.wait(2)
+            try:
+                return original(self, msg_type, *args, **kwargs)
+            finally:
+                resumed.set()
+        return original(self, msg_type, *args, **kwargs)
+
+    class MetricsGate:
+        turns = 0
+
+        def wait(self, timeout):
+            self.turns += 1
+            return self.turns > 1
+
+    monkeypatch.setattr(LatZero, "_request", request)
+
+    def old_owner(peer):
+        peer.handshake()
+        peer.ack(peer.receive())
+        request = peer.receive()
+        assert request["type"] == "switch_pool"
+        send_redirect(peer, request, ports["new"], ports["old"])
+
+    def new_owner(peer):
+        hello(peer)
+        request = peer.receive()
+        peer.ack(request)
+        assert resumed.wait(2)
+        request = peer.receive()
+        assert request["type"] == "list_clients", "Old worker metrics crossed owner generation"
+        peer.ack(request, {"clients": ["client"]})
+        finish(peer)
+
+    with raw_server(new_owner) as ports["new"], raw_server(old_owner) as ports["old"]:
+        client = LatZero("latzero://client", "old", port=ports["old"])
+        gate = MetricsGate()
+        thread = None
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(LatZero, "_start_metrics_push", lambda self: None)
+                client.process.register(lambda: 1, name="job")
+            closed_event = client._closed_event
+            client._closed_event = gate
+            thread = threading.Thread(target=client._metrics_push_loop)
+            thread.start()
+            assert started.wait(1)
+            client._closed_event = closed_event
+            client.switch_pool("new", timeout=1)
+            release.set()
+            assert resumed.wait(1)
+            assert client.clients() == ["client"]
+            assert not client._pending
+        finally:
+            release.set()
+            client._closed_event = closed_event
+            client.disconnect()
+            if thread is not None:
+                thread.join(timeout=2)
+                assert not thread.is_alive()

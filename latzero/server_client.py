@@ -255,7 +255,14 @@ class LatZero:
             previous.join(timeout=self._remaining(deadline))
         sock = None
         try:
-            sock = socket.create_connection(endpoint, timeout=self._remaining(deadline))
+            hosts = ["127.0.0.1", "::1"] if endpoint[0].lower() == "localhost" else [endpoint[0]]
+            for index, host in enumerate(hosts):
+                try:
+                    sock = socket.create_connection((host, endpoint[1]), timeout=self._remaining(deadline))
+                    break
+                except OSError:
+                    if index == len(hosts) - 1:
+                        raise
             sock.setblocking(False)
             if not self._send_lock.acquire(timeout=self._remaining(deadline)):
                 raise ServerTimeoutError("Timed out installing the client transport")
@@ -404,16 +411,23 @@ class LatZero:
         """
         while not self._closed_event.wait(1.0):
             try:
-                # Local auto-scaling
-                if self._replica_manager is not None:
-                    self._replica_manager.check_local_autoscale()
-                    metrics = self._replica_manager.get_all_metrics()
+                with self._state_lock:
+                    if self._closing or self._disconnected:
+                        continue
+                    manager = self._replica_manager
+                    generation = self._generation
+                    pool_name = self._pool_name
+                if manager is not None:
+                    manager.check_local_autoscale()
+                    metrics = manager.get_all_metrics()
                     if metrics:
                         try:
                             self._request(
                                 "worker_metrics",
+                                pool=pool_name,
                                 payload={"metrics": metrics},
                                 timeout=2.0,
+                                expected_generation=generation,
                             )
                         except Exception:
                             pass
@@ -568,9 +582,12 @@ class LatZero:
         return True
 
     def _new_pending(self, allow_closing: bool = False, *, msg_type: str = "",
-                     pool: Optional[str] = None) -> Tuple[str, "queue.Queue[dict]", int, str]:
+                     pool: Optional[str] = None,
+                     expected_generation: Optional[int] = None) -> Tuple[str, "queue.Queue[dict]", int, str]:
         with self._state_lock:
             self._check_connected()
+            if expected_generation is not None and expected_generation != self._generation:
+                raise PoolDisconnectedError("Connection changed before request admission")
             if self._closing and not allow_closing:
                 raise PoolDisconnectedError("Client is changing pools or disconnecting")
             if len(self._pending) >= self._max_pending:
@@ -596,11 +613,12 @@ class LatZero:
         *,
         deadline: Optional[float] = None,
         allow_closing: bool = False,
+        expected_generation: Optional[int] = None,
     ) -> dict:
         if deadline is None:
             deadline = self._deadline(timeout)
         request_id, pending, generation, current_pool = self._new_pending(
-            allow_closing, msg_type=msg_type, pool=pool)
+            allow_closing, msg_type=msg_type, pool=pool, expected_generation=expected_generation)
         try:
             if msg_type in {"join_pool", "switch_pool"}:
                 with self._state_lock:

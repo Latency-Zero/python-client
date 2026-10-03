@@ -295,7 +295,7 @@ class ThreadWorkerBackend(WorkerBackend):
         if not isinstance(count, int) or isinstance(count, bool):
             raise ValueError("Worker count must be an integer")
         with self._condition:
-            if self._stopped:
+            if self._stopped or not self._ctx.active:
                 return
             count = max(self._min, min(count, self._max))
             self._workers = [worker for worker in self._workers if worker.is_alive()]

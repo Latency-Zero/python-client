@@ -280,5 +280,7 @@ def test_detached_context_cannot_start_queued_effects_or_admit_new_work(kind):
         assert effects == []
         assert pool.active_count == 0
         assert not pool.submit("new", "caller", {})
+        pool.scale_up()
+        assert pool.active_count == 0
     finally:
         pool.stop()
