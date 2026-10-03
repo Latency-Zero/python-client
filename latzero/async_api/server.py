@@ -34,6 +34,7 @@ class AsyncLatZero:
         callback_queue_size: int = 128,
         max_pending_requests: int = 256,
         max_frame_bytes: int = 1024 * 1024,
+        max_redirect_hops: int = 4,
     ):
         self._client = LatZero(
             dsn=dsn,
@@ -46,10 +47,15 @@ class AsyncLatZero:
             callback_queue_size=callback_queue_size,
             max_pending_requests=max_pending_requests,
             max_frame_bytes=max_frame_bytes,
+            max_redirect_hops=max_redirect_hops,
         )
 
     async def __aenter__(self) -> "AsyncLatZero":
         return self
+
+    @property
+    def max_redirect_hops(self) -> int:
+        return self._client.max_redirect_hops
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
         await self.disconnect()

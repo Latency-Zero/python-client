@@ -91,7 +91,7 @@ def _default_send_result(client: Any, request_id: str, target_client_id: str,
             client._send_message(message, generation=generation, deadline=deadline)
     except Exception:
         if hasattr(client, "_close_connection"):
-            client._close_connection("Worker result delivery failed", deadline=deadline)
+            client._close_connection("Worker result delivery failed", deadline=deadline, generation=generation)
         raise
 
 

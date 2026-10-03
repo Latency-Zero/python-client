@@ -43,6 +43,7 @@ class _PoolRedirect(Exception):
     def __init__(self, metadata: dict) -> None:
         super().__init__("Pool owner redirect")
         self.metadata = metadata
+        self.manager = None
 
 
 def _ensure_jsonable(value: Any) -> None:
@@ -235,8 +236,12 @@ class LatZero:
     def _connect(self, timeout: float = 5.0) -> None:
         deadline = self._deadline(timeout)
         with self._lifecycle_lock:
-            self._establish_pool(self._pool_name, self._auth_token,
-                                 (self._host, self._port), deadline)
+            try:
+                self._establish_pool(self._pool_name, self._auth_token,
+                                     (self._host, self._port), deadline)
+            except BaseException:
+                self._close_connection("Client handshake failed", deadline=deadline)
+                raise
 
     def _open_transport(self, endpoint: Tuple[str, int], deadline: float) -> None:
         self._remaining(deadline)
@@ -290,6 +295,8 @@ class LatZero:
         hops = 0
         while True:
             if redirect is not None:
+                if redirect.manager is not None:
+                    redirect.manager.destroy_all(timeout=0)
                 target = (redirect.metadata["host"], redirect.metadata["port"])
                 key = self._endpoint_key(target, pool)
                 if hops >= self._max_redirect_hops:
@@ -493,6 +500,7 @@ class LatZero:
         elif not self._send_lock.acquire(timeout=self._remaining(deadline)):
             raise ServerTimeoutError("Timed out waiting to send a server request")
         failed = None
+        transport_generation = None
         try:
             with self._state_lock:
                 if generation is not None and generation != self._generation:
@@ -500,15 +508,21 @@ class LatZero:
                 if worker_context is not None and not worker_context.active:
                     return False
                 if (generation is not None and self._closing
-                        and message.get("type") not in {"switch_pool", "leave_pool", "app_result"}):
+                        and message.get("type") not in {"hello", "join_pool", "switch_pool", "leave_pool", "app_result"}):
                     raise PoolDisconnectedError("Client is changing pools or disconnecting")
                 self._check_connected()
                 sock = self._sock
+                transport_generation = self._transport_generation
             view = memoryview(encoded)
             while view:
                 try:
                     if self._closed_event.is_set():
                         raise PoolDisconnectedError("Client is disconnected")
+                    with self._state_lock:
+                        if transport_generation != self._transport_generation:
+                            if len(view) != len(encoded):
+                                raise OSError("Transport changed during a partial send")
+                            return False
                     _, writable, exceptional = select.select([], [sock], [sock],
                                                                min(0.1, self._remaining(deadline)))
                     if exceptional:
@@ -537,10 +551,12 @@ class LatZero:
             self._send_lock.release()
             if failed is not None:
                 # A partially sent frame must never be reused on this connection.
-                self._close_connection("Connection failed while sending", deadline=deadline)
+                self._close_connection("Connection failed while sending", deadline=deadline,
+                                       transport_generation=transport_generation)
         return True
 
-    def _new_pending(self, allow_closing: bool = False) -> Tuple[str, "queue.Queue[dict]", int, str]:
+    def _new_pending(self, allow_closing: bool = False, *, msg_type: str = "",
+                     pool: Optional[str] = None) -> Tuple[str, "queue.Queue[dict]", int, str]:
         with self._state_lock:
             self._check_connected()
             if self._closing and not allow_closing:
@@ -550,11 +566,14 @@ class LatZero:
             request_id = self._next_request_id()
             pending: "queue.Queue[dict]" = queue.Queue(maxsize=4)
             self._pending[request_id] = pending
+            self._pending_kinds[request_id] = (msg_type, self._transport_generation,
+                                               pool if pool is not None else self._pool_name)
             return request_id, pending, self._generation, self._pool_name
 
     def _remove_pending(self, request_id: str) -> None:
         with self._state_lock:
             self._pending.pop(request_id, None)
+            self._pending_kinds.pop(request_id, None)
 
     def _request(
         self,
@@ -568,9 +587,10 @@ class LatZero:
     ) -> dict:
         if deadline is None:
             deadline = self._deadline(timeout)
-        request_id, pending, generation, current_pool = self._new_pending(allow_closing)
+        request_id, pending, generation, current_pool = self._new_pending(
+            allow_closing, msg_type=msg_type, pool=pool)
         try:
-            if msg_type == "switch_pool":
+            if msg_type in {"join_pool", "switch_pool"}:
                 with self._state_lock:
                     self._switch_target = (request_id, pool, (payload or {}).get("auth_token"))
             if not self._send_message({
@@ -585,9 +605,10 @@ class LatZero:
                                           deadline=deadline, pending=pending)
         finally:
             self._remove_pending(request_id)
-            if msg_type == "switch_pool":
+            if msg_type in {"join_pool", "switch_pool"}:
                 with self._state_lock:
-                    self._switch_target = None
+                    if self._switch_target is not None and self._switch_target[0] == request_id:
+                        self._switch_target = None
 
     def _wait_for_message(self, request_id: str, timeout: float = 5.0,
                           expected_types: Optional[set] = None, *,
@@ -608,6 +629,8 @@ class LatZero:
             except queue.Empty as exc:
                 raise ServerTimeoutError(f"Timed out waiting for server response: {request_id}") from exc
 
+            if isinstance(reply, _PoolRedirect):
+                raise reply
             if reply.get("type") == "error":
                 self._raise_server_error(reply)
             if reply.get("type") in expected_types:
@@ -625,12 +648,10 @@ class LatZero:
             raise ServerTimeoutError(text)
         raise ServerProtocolError(f"{code}: {text}")
 
-    def _receiver_loop(self) -> None:
-        with self._state_lock:
-            sock = self._sock
+    def _receiver_loop(self, sock, transport_generation: int, stop: threading.Event) -> None:
         buffer = bytearray()
         try:
-            while not self._closed_event.is_set():
+            while not stop.is_set():
                 try:
                     readable, _, exceptional = select.select([sock], [], [sock], 0.2)
                     if exceptional:
@@ -663,22 +684,47 @@ class LatZero:
                         raise ServerProtocolError("Invalid server message")
                     request_id = message.get("request_id")
                     with self._state_lock:
-                        if (message["type"] == "ack" and self._switch_target is not None
+                        if (transport_generation != self._transport_generation
+                                or self._sock is not sock or self._disconnected):
+                            return
+                        pending_queue = self._pending.get(request_id) if request_id else None
+                        pending_kind = self._pending_kinds.get(request_id)
+                        if message["type"] == "redirect":
+                            try:
+                                if (pending_queue is None or pending_kind is None
+                                        or pending_kind[0] not in {"join_pool", "switch_pool"}
+                                        or pending_kind[1] != transport_generation):
+                                    raise ServerProtocolError("Unexpected pool redirect")
+                                redirect = _PoolRedirect(self._validate_redirect(message, pending_kind[2]))
+                            except ServerProtocolError as exc:
+                                if pending_queue is not None:
+                                    pending_queue.put_nowait({"type": "error", "payload": {
+                                        "code": "invalid_redirect", "message": str(exc)}})
+                                raise
+                        if (message["type"] == "ack" and pending_kind is not None
+                                and pending_kind[0] in {"join_pool", "switch_pool"}
+                                and pending_kind[1] == transport_generation
+                                and self._switch_target is not None
                                 and self._switch_target[0] == request_id):
                             # Commit affinity before reading frames following the switch ACK.
-                            self._generation += 1
+                            if self._pool_name != self._switch_target[1]:
+                                self._generation += 1
+                                self._replica_manager = None
+                                for name in self._processes:
+                                    self._event_handlers.pop(f"{self._client_id}:{name}", None)
+                                self._processes.clear()
+                                self._fail_pending("Pool membership changed", keep=request_id)
                             self._pool_name = self._switch_target[1]
                             self._auth_token = self._switch_target[2]
-                            self._replica_manager = None
-                            for name in self._processes:
-                                self._event_handlers.pop(f"{self._client_id}:{name}", None)
-                            self._processes.clear()
-                            self._fail_pending("Pool membership changed", keep=request_id)
                             self._closing = False
                             self._state_changed.notify_all()
-                        pending_queue = self._pending.get(request_id) if request_id else None
                         generation = self._generation
                         current_pool = self._pool_name
+                    if message["type"] == "redirect":
+                        redirect.manager = self._detach_transport("Pool owner redirected", keep=request_id,
+                                                                  transport_generation=transport_generation)
+                        pending_queue.put_nowait(redirect)
+                        return
                     if pending_queue is not None and message["type"] in {"ack", "error", "app_result"}:
                         pending_queue.put_nowait(message)
                     elif message["type"] not in {"ack", "error"}:
@@ -687,7 +733,48 @@ class LatZero:
         except Exception:
             _logger.debug("Daemon receive loop failed", exc_info=True)
         finally:
-            self._close_connection("Connection to latzero server was closed")
+            self._close_connection("Connection to latzero server was closed",
+                                   transport_generation=transport_generation)
+
+    def _detach_transport(self, reason: str, keep: str, transport_generation: int):
+        """Seal a redirected socket without stopping the client's callback executor."""
+        with self._state_lock:
+            if self._disconnected or transport_generation != self._transport_generation:
+                return None
+            self._running = False
+            self._closing = True
+            self._generation += 1
+            self._transport_generation += 1
+            self._transport_stop.set()
+            manager, self._replica_manager = self._replica_manager, None
+            if manager is not None:
+                with manager._lock:
+                    pools = list(manager._pools.values())
+                for pool in pools:
+                    pool._ctx.active = False
+                    if pool not in self._retired_pools:
+                        self._retired_pools.append(pool)
+            for name in self._processes:
+                self._event_handlers.pop(f"{self._client_id}:{name}", None)
+            self._processes.clear()
+            self._fail_pending(reason, keep=keep)
+            self._state_changed.notify_all()
+        with self._send_lock:
+            sock, self._sock = self._sock, None
+            self._shutdown_socket(sock)
+        return manager
+
+    @staticmethod
+    def _shutdown_socket(sock) -> None:
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def _dispatch_message(self, message: dict, generation: Optional[int] = None,
                           pool_name: Optional[str] = None) -> None:
@@ -697,7 +784,7 @@ class LatZero:
                 generation = self._generation
             if pool_name is None:
                 pool_name = self._pool_name
-            if self._closing or not self._dispatch_enabled:
+            if generation != self._generation or self._closing or not self._dispatch_enabled:
                 return
             manager = self._replica_manager
         incoming_pool = message.get("pool") or pool_name
@@ -838,6 +925,8 @@ class LatZero:
             with self._state_lock:
                 self._closing = True
                 manager = self._replica_manager
+                previous_pool = self._pool_name
+                endpoint = self._transport_endpoint
             # Finish any frame already in progress before sending the switch.
             if not self._send_lock.acquire(timeout=self._remaining(deadline)):
                 self._close_connection("Pool switch could not quiesce socket writes", deadline=deadline)
@@ -846,22 +935,34 @@ class LatZero:
             if manager is not None:
                 manager.pause_all()
             try:
-                self._request("switch_pool", pool=pool,
-                              payload={"client_id": self._client_id, "pool": pool,
-                                       "auth_token": auth_token},
-                              deadline=deadline, allow_closing=True)
+                try:
+                    self._request("switch_pool", pool=pool,
+                                  payload={"client_id": self._client_id, "pool": pool,
+                                           "auth_token": auth_token},
+                                  deadline=deadline, allow_closing=True)
+                except _PoolRedirect as redirect:
+                    try:
+                        self._establish_pool(pool, auth_token, endpoint, deadline, redirect)
+                    except BaseException:
+                        self._close_connection("Redirected pool switch failed", deadline=deadline)
+                        raise
             except ServerTimeoutError:
                 # A lost switch ACK leaves membership uncertain, so do not reuse the socket.
                 self._close_connection("Pool switch timed out", deadline=deadline)
                 raise
             except BaseException:
-                if manager is not None:
+                if manager is not None and not self._disconnected:
                     manager.resume_all()
                 raise
             else:
                 if manager is not None:
-                    manager.destroy_all(timeout=max(0.0, deadline - time.monotonic()))
+                    if previous_pool == pool and self._replica_manager is manager:
+                        manager.resume_all()
+                    else:
+                        manager.destroy_all(timeout=max(0.0, deadline - time.monotonic()))
         finally:
+            if manager is not None and self._replica_manager is not manager:
+                manager.destroy_all(timeout=0)
             with self._state_lock:
                 self._closing = False
                 self._state_changed.notify_all()
@@ -871,6 +972,7 @@ class LatZero:
         with self._state_lock:
             pending = [(key, value) for key, value in self._pending.items() if key != keep]
             self._pending = {key: value for key, value in self._pending.items() if key == keep}
+            self._pending_kinds = {key: value for key, value in self._pending_kinds.items() if key == keep}
         for _, inbox in pending:
             error = {"type": "error", "payload": {"code": "connection_closed", "message": reason}}
             try:
@@ -882,23 +984,30 @@ class LatZero:
                 while True:
                     try:
                         reply = inbox.get_nowait()
-                        replies.setdefault(reply.get("type"), reply)
+                        key = type(reply) if isinstance(reply, _PoolRedirect) else reply.get("type")
+                        replies.setdefault(key, reply)
                     except queue.Empty:
                         break
                 for reply in list(replies.values())[:3]:
                     inbox.put_nowait(reply)
                 inbox.put_nowait(error)
 
-    def _close_connection(self, reason: str, deadline: Optional[float] = None) -> None:
+    def _close_connection(self, reason: str, deadline: Optional[float] = None, *,
+                           generation: Optional[int] = None,
+                           transport_generation: Optional[int] = None) -> None:
         if deadline is None:
             deadline = time.monotonic() + 0.5
         with self._state_lock:
-            if self._disconnected:
+            if (self._disconnected
+                    or (generation is not None and generation != self._generation)
+                    or (transport_generation is not None and transport_generation != self._transport_generation)):
                 return
             self._running = False
             self._disconnected = True
             self._closing = True
             self._generation += 1
+            self._transport_generation += 1
+            self._transport_stop.set()
             self._closed_event.set()
             self._state_changed.notify_all()
             manager = self._replica_manager
@@ -911,15 +1020,7 @@ class LatZero:
         # socket teardown are serialized by the same lock.
         with self._send_lock:
             sock, self._sock = self._sock, None
-            if sock is not None:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            self._shutdown_socket(sock)
         if manager is not None:
             manager.destroy_all(timeout=max(0.0, deadline - time.monotonic()))
         with self._state_lock:
@@ -1106,7 +1207,7 @@ class LatZero:
                       response_to: Optional[str]):
         deadline = self._deadline(timeout)
         _ensure_jsonable(payload)
-        request_id, pending, generation, pool_name = self._new_pending()
+        request_id, pending, generation, pool_name = self._new_pending(msg_type=msg_type)
         try:
             if not self._send_message({"type": msg_type, "request_id": request_id,
                                        "client_id": self._client_id, "pool": pool_name,
