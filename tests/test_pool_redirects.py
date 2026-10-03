@@ -668,3 +668,261 @@ def test_redirect_limit_is_readonly_and_zero_omits_capability(facade):
                 client.max_redirect_hops = 1
         finally:
             (client._client if facade is AsyncLatZero else client).disconnect()
+
+
+def test_disabled_redirect_is_rejected_without_owner_connection(monkeypatch):
+    clients = capture_client(monkeypatch)
+
+    def serve(peer):
+        request = peer.receive()
+        assert request["payload"]["capabilities"] == []
+        peer.ack(request)
+        request = peer.receive()
+        send_redirect(peer, request, 65000, peer.sock.getsockname()[1])
+
+    with raw_server(serve) as port:
+        with pytest.raises((ServerProtocolError, PoolDisconnectedError)):
+            LatZero("latzero://disabled", "pool", port=port, max_redirect_hops=0)
+        assert_closed(clients[0])
+
+
+def test_localhost_cycle_uses_actual_numeric_transport_endpoint(monkeypatch):
+    clients = capture_client(monkeypatch)
+    connections = []
+    original = socket.create_connection
+
+    def connect(address, *args, **kwargs):
+        connections.append(address)
+        return original(("127.0.0.1", address[1]), *args, **kwargs)
+
+    monkeypatch.setattr(server_client.socket, "create_connection", connect)
+
+    def serve(peer):
+        hello(peer)
+        request = peer.receive()
+        port = peer.sock.getsockname()[1]
+        send_redirect(peer, request, port, port)
+
+    with raw_server(serve) as port:
+        with pytest.raises(ServerProtocolError, match="cycle"):
+            LatZero("latzero://localhost-cycle", "pool", host="localhost", port=port)
+        assert connections == [("localhost", port)]
+        assert_closed(clients[0])
+
+
+def test_failed_redirected_switch_auth_does_not_restore_old_owner():
+    ports = {}
+
+    def old_owner(peer):
+        peer.handshake()
+        request = peer.receive()
+        assert request["type"] == "switch_pool"
+        send_redirect(peer, request, ports["new"], ports["old"])
+
+    def new_owner(peer):
+        hello(peer)
+        request = peer.receive()
+        assert request["type"] == "join_pool"
+        peer.send("error", request["request_id"], {"code": "auth_failed", "message": "Owner denied"})
+        assert peer.receive() is None
+
+    with raw_server(new_owner) as ports["new"], raw_server(old_owner) as ports["old"]:
+        client = LatZero("latzero://switch-auth", "old", port=ports["old"])
+        try:
+            with pytest.raises(AuthenticationError, match="Owner denied"):
+                client.switch_pool("new", "denied", timeout=1)
+            assert_closed(client)
+            assert client._port == ports["old"]
+            assert client.pool_name == "old"
+        finally:
+            client.disconnect()
+
+
+def test_redirect_timeout_before_following_does_not_open_owner_or_leak(monkeypatch):
+    clients = capture_client(monkeypatch)
+    connections = []
+    original = socket.create_connection
+    original_wait = LatZero._wait_for_message
+
+    class Clock:
+        now = 100.0
+
+        @classmethod
+        def monotonic(cls):
+            return cls.now
+
+    def connect(address, *args, **kwargs):
+        connections.append(address)
+        return original(address, *args, **kwargs)
+
+    def wait(self, request_id, *args, **kwargs):
+        try:
+            return original_wait(self, request_id, *args, **kwargs)
+        except server_client._PoolRedirect:
+            Clock.now = 102.0
+            raise
+
+    def serve(peer):
+        hello(peer)
+        request = peer.receive()
+        send_redirect(peer, request, 65000, peer.sock.getsockname()[1])
+
+    with raw_server(serve) as port:
+        monkeypatch.setattr(server_client, "time", Clock)
+        monkeypatch.setattr(server_client.socket, "create_connection", connect)
+        monkeypatch.setattr(LatZero, "_wait_for_message", wait)
+        with pytest.raises(ServerTimeoutError):
+            LatZero("latzero://expired-hop", "pool", port=port, timeout=1)
+        assert connections == [("127.0.0.1", port)]
+        assert_closed(clients[0])
+
+
+def test_redirect_owner_connection_failure_is_not_retried(monkeypatch):
+    clients = capture_client(monkeypatch)
+    connections = []
+    original = socket.create_connection
+
+    def connect(address, *args, **kwargs):
+        connections.append(address)
+        if len(connections) > 1:
+            raise OSError("Injected owner connection refusal")
+        return original(address, *args, **kwargs)
+
+    monkeypatch.setattr(server_client.socket, "create_connection", connect)
+
+    def serve(peer):
+        hello(peer)
+        request = peer.receive()
+        send_redirect(peer, request, 65000, peer.sock.getsockname()[1])
+
+    with raw_server(serve) as port:
+        with pytest.raises(ServerConnectionError):
+            LatZero("latzero://refused-owner", "pool", port=port)
+        assert connections == [("127.0.0.1", port), ("127.0.0.1", 65000)]
+        assert_closed(clients[0])
+
+
+@pytest.mark.parametrize("kind", ["event", "result", "buffer"])
+def test_redirect_fences_later_callbacks_after_old_callback_was_blocked(kind):
+    ports = {}
+    dispatch = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    stale = []
+
+    def block(*args, **kwargs):
+        started.set()
+        assert release.wait(2)
+
+    def tail(*args, **kwargs):
+        finished.set()
+
+    def old_owner(peer):
+        peer.handshake()
+        assert dispatch.wait(1)
+        if kind == "event":
+            peer.send("emit_event", payload={"event": "old", "data": {}}, pool="old")
+        elif kind == "result":
+            peer.send("app_result", "old-result", {"value": "old", "error": None}, pool="old")
+        else:
+            peer.send("buffer_update", payload={"operation": "set", "key": "key",
+                                                "entry": {"value": "old"}}, pool="old")
+        assert started.wait(1)
+        request = peer.receive()
+        send_redirect(peer, request, ports["new"], ports["old"])
+
+    def new_owner(peer):
+        hello(peer)
+        request = peer.receive()
+        assert request["type"] == "join_pool"
+        peer.ack(request)
+        finish(peer)
+
+    with raw_server(new_owner) as ports["new"], raw_server(old_owner) as ports["old"]:
+        client = LatZero("latzero://callbacks", "old", port=ports["old"], callback_workers=1)
+        try:
+            if kind == "event":
+                client.on_event("old")(block)
+                client.on_event("old")(lambda: stale.append("old"))
+            elif kind == "result":
+                client.on("on_app_result", block)
+                client.on("on_app_result", stale.append)
+            else:
+                client.on("on_update", block)
+                client.on("on_buffer_update", stale.append)
+            dispatch.set()
+            assert started.wait(1)
+            assert client._callbacks.submit(tail)
+            client.switch_pool("new", timeout=1)
+            release.set()
+            assert finished.wait(1)
+            assert stale == []
+        finally:
+            release.set()
+            client.disconnect()
+
+
+def test_matching_app_result_push_does_not_consume_ordinary_ack_waiter():
+    ready = threading.Event()
+    results = queue.Queue()
+
+    def serve(peer):
+        peer.handshake()
+        request = peer.receive()
+        peer.send("app_result", request["request_id"], {"value": "push", "error": None})
+        assert ready.wait(1)
+        peer.ack(request, {"clients": ["client"]})
+        finish(peer)
+
+    with raw_server(serve) as port:
+        client = LatZero("latzero://client", "pool", port=port)
+        try:
+            def on_result(payload):
+                results.put(payload)
+                ready.set()
+
+            client.on("on_app_result", on_result)
+            assert client.clients() == ["client"]
+            assert results.get(timeout=1) == {"value": "push", "error": None}
+        finally:
+            client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_async_facade_follows_join_and_switch_redirects():
+    ports = {}
+
+    def router(peer):
+        hello(peer)
+        request = peer.receive()
+        send_redirect(peer, request, ports["old"], ports["router"])
+
+    def old_owner(peer):
+        hello(peer)
+        request = peer.receive()
+        peer.ack(request)
+        request = peer.receive()
+        assert request["type"] == "switch_pool"
+        send_redirect(peer, request, ports["new"], ports["router"])
+
+    def new_owner(peer):
+        hello(peer)
+        request = peer.receive()
+        assert request["type"] == "join_pool"
+        assert request["payload"]["auth_token"] == "new-secret"
+        peer.ack(request)
+        request = peer.receive()
+        assert request["type"] == "get_buffer"
+        peer.ack(request, {"exists": True, "entry": {"value": 42}})
+        finish(peer)
+
+    with raw_server(new_owner) as ports["new"], raw_server(old_owner) as ports["old"], raw_server(router) as ports["router"]:
+        client = AsyncLatZero("latzero://async-redirect", "old", port=ports["router"], max_redirect_hops=2)
+        try:
+            assert client.max_redirect_hops == 2
+            await client.switch_pool("new", "new-secret", timeout=1)
+            assert await client.get("value") == 42
+            assert client._client._port == ports["router"]
+        finally:
+            await client.disconnect()
